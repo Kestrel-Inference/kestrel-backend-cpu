@@ -9,10 +9,10 @@ use crate::test_util::{
     TestEnv, create_expert_pool, destroy_expert_pool, empty_moe_forward_cached_test_args,
     empty_moe_route_test_args,
 };
+use crate::tests_expert_pool_support::{TestExpert, model_values, reference_cached_output};
 use crate::tests_native_support::{
     all_native_kinds, block_info, fixture, host_source, native_host_matrix, native_weight_view,
 };
-use crate::tests_v15_support::{TestExpert, model_values, reference_cached_output};
 
 fn assert_close_rel(actual: &[f32], expected: &[f32], label: &str) {
     assert_eq!(actual.len(), expected.len(), "{label} length");

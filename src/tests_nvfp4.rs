@@ -11,7 +11,7 @@ use crate::test_util::{
     TestEnv, assert_close_values, create_expert_pool, destroy_expert_pool,
     empty_moe_forward_cached_test_args, empty_moe_route_test_args,
 };
-use crate::tests_v15_support::model_values;
+use crate::tests_expert_pool_support::model_values;
 
 struct Nvfp4Fixture {
     codes: Vec<u8>,

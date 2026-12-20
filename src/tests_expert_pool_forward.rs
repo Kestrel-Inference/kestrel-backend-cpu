@@ -7,7 +7,7 @@ use crate::test_util::{
     destroy_expert_pool, empty_moe_forward_cached_test_args, empty_moe_route_test_args, encode_f32,
     quant_group_size, upload_expert_pool_slot,
 };
-use crate::tests_v15_support::{
+use crate::tests_expert_pool_support::{
     TestExpert, model_values, reference_cached_output, reference_expert_output,
 };
 

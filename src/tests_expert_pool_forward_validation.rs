@@ -8,7 +8,7 @@ use crate::test_util::{
     destroy_expert_pool, destroy_secondary_context_stream, empty_moe_forward_cached_test_args,
     quant_group_size, upload_expert_pool_slot,
 };
-use crate::tests_v15_support::model_values;
+use crate::tests_expert_pool_support::model_values;
 
 #[test]
 fn moe_forward_cached_validation_errors() {

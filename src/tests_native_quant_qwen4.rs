@@ -5,8 +5,8 @@ use kestrel_model_dflash2_ext::KestrelDflash2SelectorArgs;
 use kestrel_model_qwen4_ext::{KestrelHyperConnectionPreArgs, KestrelPleEmbeddedArgs};
 
 use crate::test_util::TestEnv;
+use crate::tests_expert_pool_support::model_values;
 use crate::tests_native_support::{NativeFixture, fixture, host_source, native_weight_view};
-use crate::tests_v15_support::model_values;
 
 fn assert_close(actual: &[f32], expected: &[f32], label: &str) {
     assert_eq!(actual.len(), expected.len(), "{label} length");

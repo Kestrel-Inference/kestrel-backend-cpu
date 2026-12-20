@@ -26,7 +26,17 @@ mod test_util;
 #[cfg(test)]
 mod tests_attention;
 #[cfg(test)]
+mod tests_dflash2_ops;
+#[cfg(test)]
 mod tests_dtype;
+#[cfg(test)]
+mod tests_expert_pool;
+#[cfg(test)]
+mod tests_expert_pool_forward;
+#[cfg(test)]
+mod tests_expert_pool_forward_validation;
+#[cfg(test)]
+mod tests_expert_pool_support;
 #[cfg(test)]
 mod tests_gemm;
 #[cfg(test)]
@@ -54,11 +64,17 @@ mod tests_nvfp4;
 #[cfg(test)]
 mod tests_ops;
 #[cfg(test)]
+mod tests_ops_contract;
+#[cfg(test)]
 mod tests_quant;
 #[cfg(test)]
 mod tests_quant_validation;
 #[cfg(test)]
 mod tests_qwen4;
+#[cfg(test)]
+mod tests_qwen4_ple_embedded;
+#[cfg(test)]
+mod tests_qwen4_qsa;
 #[cfg(test)]
 mod tests_qwen4_seq;
 #[cfg(test)]
@@ -68,35 +84,19 @@ mod tests_runtime;
 #[cfg(test)]
 mod tests_runtime_alloc;
 #[cfg(test)]
+mod tests_runtime_contract;
+#[cfg(test)]
 mod tests_runtime_events;
 #[cfg(test)]
 mod tests_sample;
 #[cfg(test)]
 mod tests_upload_batch;
 #[cfg(test)]
-mod tests_v12;
-#[cfg(test)]
-mod tests_v13;
-#[cfg(test)]
-mod tests_v14;
-#[cfg(test)]
-mod tests_v15;
-#[cfg(test)]
-mod tests_v15_forward;
-#[cfg(test)]
-mod tests_v15_forward_validation;
-#[cfg(test)]
-mod tests_v15_support;
-#[cfg(test)]
 mod tests_vision;
 #[cfg(test)]
 mod tests_vision_more;
 #[cfg(test)]
 mod tests_vision_patchify;
-#[cfg(test)]
-mod tests_wave2;
-#[cfg(test)]
-mod tests_wave2_ops;
 
 use kestrel_backend_abi::{
     KESTREL_OK, KestrelBackendApi, KestrelPlugin, KestrelPluginInfo, KestrelStatus,
