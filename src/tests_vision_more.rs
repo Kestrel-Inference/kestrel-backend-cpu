@@ -4,7 +4,10 @@ use kestrel_vision_ext::*;
 use crate::test_util::TestEnv;
 use crate::tests_vision::{DTYPES, F16, F32, assert_close, expect_status, pattern, vision_ops};
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep operation parameters in backend contract order"
+)]
 fn sdpa_expected(
     q: &[f32],
     k: &[f32],

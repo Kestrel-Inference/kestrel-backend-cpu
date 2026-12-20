@@ -39,7 +39,10 @@ struct AttentionCtx<'a> {
 }
 
 impl AttentionCtx<'_> {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Keep operation parameters in backend contract order"
+    )]
     fn cache_row<'a>(
         &self,
         cache: &'a [u8],
@@ -74,7 +77,10 @@ impl AttentionCtx<'_> {
         cache.get(start..end).ok_or(KESTREL_ERR_INVALID_ARG)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Keep operation parameters in backend contract order"
+    )]
     fn attend_token(
         &self,
         out_values: &mut [f32],

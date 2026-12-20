@@ -97,7 +97,7 @@ pub(crate) fn e4m3_encode(value: f32) -> u8 {
         let upper_value = e4m3_decode(upper);
         let low_diff = magnitude - low_value;
         let upper_diff = upper_value - magnitude;
-        if upper_diff < low_diff || (upper_diff == low_diff && upper & 1 == 0) {
+        if upper_diff < low_diff || (upper & 1 == 0 && upper_diff <= low_diff) {
             upper
         } else {
             lower

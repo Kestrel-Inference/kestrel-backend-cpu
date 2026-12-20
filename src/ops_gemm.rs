@@ -21,7 +21,7 @@ pub(crate) unsafe fn gemm_impl(
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     let args_ref = unsafe { &*args };
-    if args_ref.struct_size < size_of::<KestrelGemmArgs>() as u32 {
+    if (args_ref.struct_size as usize) < size_of::<KestrelGemmArgs>() {
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     if args_ref.flags != 0 {

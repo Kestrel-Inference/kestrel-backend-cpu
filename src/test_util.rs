@@ -499,7 +499,10 @@ impl QuantizedMatrix {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep operation parameters in backend contract order"
+)]
 pub(crate) fn create_expert_pool(
     env: &TestEnv,
     max_slots: u32,

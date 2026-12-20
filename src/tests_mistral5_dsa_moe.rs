@@ -199,7 +199,10 @@ fn golden_indexer(case: &IndexerGolden<'_>) -> (Vec<i32>, Vec<f32>) {
     (selected, cache)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep operation parameters in backend contract order"
+)]
 fn golden_attention(
     q: &[f32],
     k: &[f32],

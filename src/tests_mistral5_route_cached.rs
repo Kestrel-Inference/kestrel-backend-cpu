@@ -14,7 +14,10 @@ use crate::test_util::{
     QuantizedMatrix, TestEnv, create_expert_pool, destroy_expert_pool, upload_expert_pool_slot,
 };
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep operation parameters in backend contract order"
+)]
 fn golden_route(
     shortcut: &[f32],
     tokens: usize,
@@ -229,7 +232,10 @@ struct CachedCase {
     eps: f32,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep operation parameters in backend contract order"
+)]
 fn golden_cached(
     case: &CachedCase,
     ffn: &[f32],
@@ -307,7 +313,10 @@ fn native_mxfp4_host_matrix(_rows: u32, _cols: u32, values: &[f32]) -> (Vec<u8>,
     (blocks, decoded)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep operation parameters in backend contract order"
+)]
 fn upload_mxfp4(
     env: &TestEnv,
     pool: *mut KestrelExpertPool,

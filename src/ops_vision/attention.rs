@@ -20,7 +20,10 @@ struct SdpaGeometry {
     cu_seqlens: Vec<usize>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep operation parameters in backend contract order"
+)]
 fn validate_sdpa(
     args: &KestrelVisionVarlenSdpaArgs,
     q: &crate::view::ViewRef,

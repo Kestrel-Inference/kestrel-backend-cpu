@@ -33,7 +33,7 @@ pub(super) fn check_header<T>(
     flags: u32,
     allowed_flags: u32,
 ) -> Result<(), KestrelStatus> {
-    if struct_size < size_of::<T>() as u32 || flags & !allowed_flags != 0 {
+    if (struct_size as usize) < size_of::<T>() || flags & !allowed_flags != 0 {
         return Err(kestrel_backend_abi::KESTREL_ERR_INVALID_ARG);
     }
     Ok(())

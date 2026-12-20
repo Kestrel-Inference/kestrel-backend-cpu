@@ -84,7 +84,7 @@ pub(crate) unsafe fn rope_impl(
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     let args_ref = unsafe { &*args };
-    if args_ref.struct_size < size_of::<KestrelRopeArgs>() as u32 {
+    if (args_ref.struct_size as usize) < size_of::<KestrelRopeArgs>() {
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     if args_ref.flags & !KESTREL_ROPE_FLAG_INTERLEAVED != 0 {

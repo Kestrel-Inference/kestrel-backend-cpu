@@ -35,7 +35,10 @@ fn prepare_weight_from(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep operation parameters in backend contract order"
+)]
 fn run_hc(
     env: &mut TestEnv,
     kind: u32,

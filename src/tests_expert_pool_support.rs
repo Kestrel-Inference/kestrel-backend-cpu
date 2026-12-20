@@ -55,7 +55,10 @@ pub(crate) fn reference_expert_output(
 
 pub(crate) type SharedCachedRef<'a> = (&'a [f32], &'a [f32], Option<&'a [f32]>, usize);
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep operation parameters in backend contract order"
+)]
 pub(crate) fn reference_cached_output(
     hidden_values: &[f32],
     tokens: usize,

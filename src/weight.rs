@@ -51,7 +51,7 @@ unsafe fn resolve_source(
     source: &KestrelDataSource,
     expected_bytes: u64,
 ) -> Result<*const u8, KestrelStatus> {
-    if source.struct_size < size_of::<KestrelDataSource>() as u32 {
+    if (source.struct_size as usize) < size_of::<KestrelDataSource>() {
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     match source.kind {
@@ -443,10 +443,10 @@ pub(crate) unsafe fn prepare_weight_impl(
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     let view = unsafe { &*weight };
-    if view.struct_size < size_of::<KestrelWeightView>() as u32 {
+    if (view.struct_size as usize) < size_of::<KestrelWeightView>() {
         return Err(KESTREL_ERR_INVALID_ARG);
     }
-    if view.quant.struct_size < size_of::<KestrelQuantSchema>() as u32 {
+    if (view.quant.struct_size as usize) < size_of::<KestrelQuantSchema>() {
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     if view.quant.kind == KESTREL_QUANT_NVFP4 {
@@ -482,7 +482,7 @@ pub(crate) unsafe fn embedding_lookup_impl(
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     let args_ref = unsafe { &*args };
-    if args_ref.struct_size < size_of::<KestrelEmbeddingArgs>() as u32 {
+    if (args_ref.struct_size as usize) < size_of::<KestrelEmbeddingArgs>() {
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     if args_ref.flags != 0 {

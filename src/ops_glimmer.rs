@@ -34,7 +34,7 @@ pub(super) fn check_args_header<T>(
     if args.is_null() {
         return Err(KESTREL_ERR_INVALID_ARG);
     }
-    if struct_size < size_of::<T>() as u32 {
+    if (struct_size as usize) < size_of::<T>() {
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     if flags & !allowed_flags != 0 {

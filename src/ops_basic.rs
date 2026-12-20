@@ -18,7 +18,7 @@ pub(crate) unsafe fn rms_norm_impl(
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     let args_ref = unsafe { &*args };
-    if args_ref.struct_size < size_of::<KestrelRmsNormArgs>() as u32 {
+    if (args_ref.struct_size as usize) < size_of::<KestrelRmsNormArgs>() {
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     if args_ref.flags != 0 {
@@ -104,7 +104,7 @@ pub(crate) unsafe fn add_impl(
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     let args_ref = unsafe { &*args };
-    if args_ref.struct_size < size_of::<KestrelAddArgs>() as u32 {
+    if (args_ref.struct_size as usize) < size_of::<KestrelAddArgs>() {
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     if args_ref.flags != 0 {
@@ -152,7 +152,7 @@ pub(crate) unsafe fn silu_and_mul_impl(
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     let args_ref = unsafe { &*args };
-    if args_ref.struct_size < size_of::<KestrelSiluMulArgs>() as u32 {
+    if (args_ref.struct_size as usize) < size_of::<KestrelSiluMulArgs>() {
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     if args_ref.flags != 0 {

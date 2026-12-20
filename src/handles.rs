@@ -126,10 +126,8 @@ pub(crate) unsafe fn query_impl(
     write_c_str(&mut info.plugin_version, env!("CARGO_PKG_VERSION"));
     write_c_str(&mut info.vendor, "cpu");
     write_c_str(&mut info.arch, "cpu");
-    info.struct_size = own as u32;
     unsafe {
         copy_out_bytes(out, capacity, &info);
-        (*out).struct_size = own as u32;
     }
     Ok(())
 }
@@ -223,10 +221,8 @@ pub(crate) unsafe fn device_caps_impl(
         | NATIVE_QUANT_MASK;
     caps.feature_mask = KESTREL_FEATURE_PINNED_HOST;
     caps.max_concurrency_hint = 8;
-    caps.struct_size = own as u32;
     unsafe {
         copy_out_bytes(out, capacity, &caps);
-        (*out).struct_size = own as u32;
     }
     Ok(())
 }

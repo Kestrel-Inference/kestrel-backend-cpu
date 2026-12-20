@@ -40,10 +40,10 @@ pub(crate) unsafe fn parse_view(
     if view.buffer.is_null() {
         return Ok(None);
     }
-    if view.struct_size < size_of::<KestrelTensorView>() as u32 {
+    if (view.struct_size as usize) < size_of::<KestrelTensorView>() {
         return Err(KESTREL_ERR_INVALID_ARG);
     }
-    if view.quant.struct_size < size_of::<KestrelQuantSchema>() as u32 {
+    if (view.quant.struct_size as usize) < size_of::<KestrelQuantSchema>() {
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     if view.quant.kind != KESTREL_QUANT_NONE {

@@ -177,7 +177,10 @@ pub(crate) unsafe fn pool_ref<'a>(
     Ok(unsafe { &*pool_ptr })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep operation parameters in backend contract order"
+)]
 unsafe fn expert_pool_create_impl(
     context: *mut KestrelContext,
     max_slots: u32,
@@ -685,7 +688,10 @@ unsafe fn moe_forward_cached_impl(
     out.write_f32(&out_values)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep operation parameters in backend contract order"
+)]
 pub(crate) unsafe extern "C" fn api_expert_pool_create(
     context: *mut KestrelContext,
     max_slots: u32,

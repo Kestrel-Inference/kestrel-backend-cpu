@@ -390,7 +390,10 @@ fn test_uniform(seed: u64) -> f64 {
     ((test_splitmix64(seed) >> 11) as f64) / 9_007_199_254_740_992.0
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep operation parameters in backend contract order"
+)]
 fn sample_rows(
     env: &mut TestEnv,
     logits: &[f32],

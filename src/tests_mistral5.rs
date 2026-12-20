@@ -59,7 +59,10 @@ fn naive_wide_read(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep operation parameters in backend contract order"
+)]
 fn naive_wide_write(
     streams: &[f32],
     update: &[f32],

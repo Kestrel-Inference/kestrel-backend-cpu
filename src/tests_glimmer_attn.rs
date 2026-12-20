@@ -65,7 +65,10 @@ fn pattern(len: usize, seed: usize) -> Vec<f32> {
         .map(|i| ((i * 37 + seed * 19) % 41) as f32 / 8.0 - 2.5)
         .collect()
 }
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep operation parameters in backend contract order"
+)]
 fn naive_attention_quant(
     q: &[f32],
     k_cache: &[u8],
@@ -154,7 +157,10 @@ fn naive_attention_quant(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep operation parameters in backend contract order"
+)]
 fn run_attention_case(
     env: &mut TestEnv,
     quant_kind: u32,

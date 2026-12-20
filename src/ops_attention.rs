@@ -18,7 +18,7 @@ pub(crate) unsafe fn kv_cache_write_impl(
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     let args_ref = unsafe { &*args };
-    if args_ref.struct_size < size_of::<KestrelKvWriteArgs>() as u32 {
+    if (args_ref.struct_size as usize) < size_of::<KestrelKvWriteArgs>() {
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     if args_ref.flags != 0 {
@@ -304,7 +304,7 @@ pub(crate) unsafe fn attention_impl(
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     let args_ref = unsafe { &*args };
-    if args_ref.struct_size < size_of::<KestrelAttentionArgs>() as u32 {
+    if (args_ref.struct_size as usize) < size_of::<KestrelAttentionArgs>() {
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     if args_ref.flags & !KESTREL_ATTENTION_FLAG_CAUSAL != 0 {

@@ -46,7 +46,10 @@ fn expect_prepare_status(
     assert_eq!(prepare_status(env, view), expected, "{label}");
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep operation parameters in backend contract order"
+)]
 fn gemm_output(
     env: &mut TestEnv,
     weight: *mut KestrelPreparedWeight,

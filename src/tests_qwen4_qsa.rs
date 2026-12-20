@@ -12,7 +12,10 @@ fn expect_status(actual: KestrelStatus, expected: KestrelStatus, label: &str) {
     assert_eq!(actual, expected, "{label}: status mismatch");
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep operation parameters in backend contract order"
+)]
 fn indexer_args(
     env: &TestEnv,
     q: *mut KestrelBuffer,

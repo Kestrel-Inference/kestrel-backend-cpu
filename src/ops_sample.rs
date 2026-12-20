@@ -84,7 +84,7 @@ fn sample_row(
             continue;
         }
         let value = logit as f64;
-        let is_max = value == max_logit;
+        let is_max = value >= max_logit;
         let weight = if is_max {
             1.0
         } else if max_logit == f64::INFINITY {
@@ -183,7 +183,7 @@ pub(crate) unsafe fn argmax_impl(
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     let args_ref = unsafe { &*args };
-    if args_ref.struct_size < size_of::<KestrelArgmaxArgs>() as u32 {
+    if (args_ref.struct_size as usize) < size_of::<KestrelArgmaxArgs>() {
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     if args_ref.flags != 0 {
@@ -259,7 +259,7 @@ pub(crate) unsafe fn sample_impl(
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     let args_ref = unsafe { &*args };
-    if args_ref.struct_size < size_of::<KestrelSampleArgs>() as u32 {
+    if (args_ref.struct_size as usize) < size_of::<KestrelSampleArgs>() {
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     if args_ref.flags != 0 {

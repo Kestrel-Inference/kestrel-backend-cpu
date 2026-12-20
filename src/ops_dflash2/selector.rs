@@ -109,7 +109,10 @@ fn validate_selector(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep operation parameters in backend contract order"
+)]
 fn select_row(
     dims: &SelectorDims,
     hidden_row: &[f32],

@@ -28,7 +28,7 @@ fn parse_cached_args(
     args: &KestrelMistral5LatentMoeCachedArgs,
 ) -> Result<(), KestrelStatus> {
     unsafe { validate_context_stream(context, stream)? };
-    if args.struct_size < core::mem::size_of::<KestrelMistral5LatentMoeCachedArgs>() as u32
+    if (args.struct_size as usize) < core::mem::size_of::<KestrelMistral5LatentMoeCachedArgs>()
         || args.flags != 0
     {
         return Err(KESTREL_ERR_INVALID_ARG);

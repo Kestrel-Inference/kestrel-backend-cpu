@@ -179,7 +179,10 @@ fn validate_indexer_dims(
     Ok(dims)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep operation parameters in backend contract order"
+)]
 fn validate_indexer_metadata(
     dims: &IndexerDims,
     positions: &[u32],
@@ -313,7 +316,10 @@ fn select_top_groups(scores: &[f64], limit: usize) -> Vec<usize> {
     order
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep operation parameters in backend contract order"
+)]
 fn indexer_sequence(
     dims: &IndexerDims,
     config: &PoolConfig<'_>,

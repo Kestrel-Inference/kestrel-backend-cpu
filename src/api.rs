@@ -59,7 +59,7 @@ use crate::ops_vision::{
 use crate::util::{copy_out_bytes, guard};
 use crate::weight::{api_embedding_lookup, api_prepare_weight, api_prepared_weight_destroy};
 
-const _: () = assert!(size_of::<KestrelBackendApi>() as u32 == KESTREL_BACKEND_API_SIZE);
+const _: () = assert!(size_of::<KestrelBackendApi>() == KESTREL_BACKEND_API_SIZE as usize);
 
 pub(crate) static QWEN4_OPS_EXTENSION: KestrelQwen4OpsExtensionV1 = KestrelQwen4OpsExtensionV1 {
     struct_size: KESTREL_QWEN4_OPS_EXT_V1_SIZE,
@@ -197,14 +197,14 @@ unsafe fn query_extension_impl(
             return Err(KESTREL_ERR_UNSUPPORTED);
         };
     let mut info = empty_extension_info();
-    info.struct_size = size_of::<KestrelExtensionInfo>() as u32;
+    info.struct_size = KESTREL_EXTENSION_INFO_SIZE;
     info.version = version;
     info.vtable = vtable;
     info.vtable_size = vtable_size;
     info.reserved0 = 0;
     unsafe {
         copy_out_bytes(out, capacity, &info);
-        (*out).struct_size = size_of::<KestrelExtensionInfo>() as u32;
+        (*out).struct_size = KESTREL_EXTENSION_INFO_SIZE;
     }
     Ok(())
 }
@@ -224,7 +224,7 @@ pub(crate) unsafe extern "C" fn api_query_extension(
 }
 
 pub(crate) static BACKEND_API: KestrelBackendApi = KestrelBackendApi {
-    struct_size: size_of::<KestrelBackendApi>() as u32,
+    struct_size: KESTREL_BACKEND_API_SIZE,
     abi_major: KESTREL_BACKEND_ABI_MAJOR,
     abi_minor: KESTREL_BACKEND_ABI_MINOR,
     reserved0: 0,
