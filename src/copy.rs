@@ -120,7 +120,7 @@ pub(crate) unsafe fn memset_bytes_impl(
     }
     let dst_data = unsafe { buffer_mut_ptr(dst_handle).add(offset) };
     unsafe {
-        ptr::write_bytes(dst_data, value as u8, byte_count);
+        ptr::write_bytes(dst_data, value.to_le_bytes()[0], byte_count);
     }
     Ok(())
 }

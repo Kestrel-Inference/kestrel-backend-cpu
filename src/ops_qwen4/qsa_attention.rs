@@ -1,3 +1,4 @@
+use crate::dtype::round_f32;
 use core::mem::size_of;
 
 use kestrel_backend_abi::*;
@@ -204,26 +205,7 @@ impl AttentionCtx<'_> {
         seq_len: usize,
     ) -> Result<(), KestrelStatus> {
         let dims = self.dims;
-        let row = token
-            .checked_mul(dims.selected_width)
-            .ok_or(KESTREL_ERR_INVALID_ARG)?;
-        let entries = self
-            .selected
-            .get(row..row + dims.selected_width)
-            .ok_or(KESTREL_ERR_INVALID_ARG)?;
-        let mut positions = Vec::new();
-        positions
-            .try_reserve_exact(entries.len())
-            .map_err(|_| KESTREL_ERR_OUT_OF_MEMORY)?;
-        for &entry in entries {
-            if entry < 0 {
-                continue;
-            }
-            let position = to_usize(entry as u64)?;
-            if position < seq_len {
-                positions.push(position);
-            }
-        }
+        let positions = self.selected_positions(token, seq_len)?;
         let hd = dims.head_dim;
         let out_token_base = token
             .checked_mul(dims.q_heads)
@@ -277,7 +259,7 @@ impl AttentionCtx<'_> {
             } else {
                 for (index, &score) in scores.iter().enumerate() {
                     let weight = (score - max_score).exp();
-                    weights[index] = weight as f32;
+                    weights[index] = round_f32(weight);
                     sum += weight;
                 }
                 if !(sum > 0.0 && sum.is_finite()) {
@@ -301,10 +283,39 @@ impl AttentionCtx<'_> {
                 }
             }
             for dim in 0..hd {
-                out_values[q_base + dim] = accum[dim] as f32;
+                out_values[q_base + dim] = round_f32(accum[dim]);
             }
         }
         Ok(())
+    }
+
+    fn selected_positions(
+        &self,
+        token: usize,
+        seq_len: usize,
+    ) -> Result<Vec<usize>, KestrelStatus> {
+        let dims = self.dims;
+        let row = token
+            .checked_mul(dims.selected_width)
+            .ok_or(KESTREL_ERR_INVALID_ARG)?;
+        let entries = self
+            .selected
+            .get(row..row + dims.selected_width)
+            .ok_or(KESTREL_ERR_INVALID_ARG)?;
+        let mut positions = Vec::new();
+        positions
+            .try_reserve_exact(entries.len())
+            .map_err(|_| KESTREL_ERR_OUT_OF_MEMORY)?;
+        for &entry in entries {
+            if entry < 0 {
+                continue;
+            }
+            let position = to_usize(entry as u64)?;
+            if position < seq_len {
+                positions.push(position);
+            }
+        }
+        Ok(positions)
     }
 }
 

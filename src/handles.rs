@@ -432,7 +432,7 @@ pub(crate) unsafe fn event_elapsed_impl(
     }
     let elapsed = end_stamp.duration_since(start_stamp);
     unsafe {
-        *out_ns = elapsed.as_nanos() as u64;
+        *out_ns = u64::try_from(elapsed.as_nanos()).map_err(|_| KESTREL_ERR_INVALID_ARG)?;
     }
     Ok(())
 }

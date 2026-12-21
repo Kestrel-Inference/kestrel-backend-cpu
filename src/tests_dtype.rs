@@ -115,3 +115,14 @@ fn bf16_exhaustive_non_nan_roundtrip() {
         }
     }
 }
+
+#[test]
+fn reference_accumulator_rounds_to_nearest_even_at_tensor_boundaries() {
+    use crate::dtype::round_f32;
+    let half_step = 2.0_f64.powi(-24);
+    assert_eq!(round_f32(1.0 + half_step).to_bits(), 0x3f80_0000);
+    assert_eq!(round_f32(1.0 + 3.0 * half_step).to_bits(), 0x3f80_0002);
+    assert_eq!(round_f32(-2.0_f64.powi(-150)).to_bits(), 0x8000_0000);
+    assert_eq!(round_f32(f64::MAX), f32::INFINITY);
+    assert!(round_f32(f64::NAN).is_nan());
+}

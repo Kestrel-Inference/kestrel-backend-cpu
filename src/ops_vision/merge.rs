@@ -72,7 +72,7 @@ fn validate_spatial_merge(
     for image in 0..images {
         let start = cu[image];
         let end = cu[image + 1];
-        if end < start || start < 0 || end > num_patches_i64 as i32 {
+        if end < start || start < 0 || i64::from(end) > num_patches_i64 {
             return Err(KESTREL_ERR_INVALID_ARG);
         }
         let height = i64::from(grids[image * 2]);

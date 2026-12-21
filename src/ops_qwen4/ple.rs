@@ -1,3 +1,5 @@
+use crate::dtype::round_f32;
+use crate::matrix::dot_f64;
 use core::mem::size_of;
 
 use kestrel_backend_abi::*;
@@ -8,7 +10,7 @@ use crate::util::{guard, try_vec_f32, try_vec_u32};
 use crate::view::{ViewRef, parse_required_view};
 
 use super::math::{
-    causal_conv_step, dot_f64, grouped_rms_norm, row_slice, row_slice_mut, sigmoid_f32, silu_f32,
+    causal_conv_step, grouped_rms_norm, row_slice, row_slice_mut, sigmoid_f32, silu_f32,
 };
 use super::{
     WeightRef, expect_view_shape, expect_weight_shape, to_usize, validate_context_stream,
@@ -236,100 +238,11 @@ fn gather_embeddings(
 fn compute_and_write(inputs: &PleComputeInputs<'_>) -> Result<(), KestrelStatus> {
     let geometry = inputs.geometry;
     let seq = inputs.seq;
-    let embed_len = geometry
-        .tokens
-        .checked_mul(geometry.embed_dim)
-        .ok_or(KESTREL_ERR_INVALID_ARG)?;
-    if inputs.embeddings.len() != embed_len {
-        return Err(KESTREL_ERR_INVALID_ARG);
-    }
     let hyper_values = inputs.hyper.read_f32()?;
-    let norm_key_values = inputs.norm_key.read_f32()?;
-    let norm_query_values = inputs.norm_query.read_f32()?;
-    let norm_conv_values = inputs.norm_conv.read_f32()?;
     let conv_weight_values = inputs.conv_weight.read_f32()?;
     let mut conv_state_values = inputs.conv_state.read_f32()?;
-
-    let key = inputs
-        .key_weight
-        .matmul_rows(inputs.embeddings, geometry.tokens)?;
-    let value = inputs
-        .value_weight
-        .matmul_rows(inputs.embeddings, geometry.tokens)?;
-    let k_norm = grouped_rms_norm(
-        &key,
-        geometry.tokens,
-        geometry.hc,
-        geometry.hidden,
-        &norm_key_values,
-        inputs.eps,
-    )?;
-    let q_norm = grouped_rms_norm(
-        &hyper_values,
-        geometry.tokens,
-        geometry.hc,
-        geometry.hidden,
-        &norm_query_values,
-        inputs.eps,
-    )?;
-    let gated_len = geometry
-        .tokens
-        .checked_mul(geometry.channel)
-        .ok_or(KESTREL_ERR_INVALID_ARG)?;
-    let mut gated = try_vec_f32(gated_len)?;
-    let inv_sqrt_hidden = 1.0 / (geometry.hidden as f64).sqrt();
-    for token in 0..geometry.tokens {
-        let token_channel = token
-            .checked_mul(geometry.channel)
-            .ok_or(KESTREL_ERR_INVALID_ARG)?;
-        let token_value = token
-            .checked_mul(geometry.hidden)
-            .ok_or(KESTREL_ERR_INVALID_ARG)?;
-        for stream in 0..geometry.hc {
-            let group_offset = stream
-                .checked_mul(geometry.hidden)
-                .ok_or(KESTREL_ERR_INVALID_ARG)?;
-            let k_row = row_slice(
-                &k_norm,
-                token_channel
-                    .checked_add(group_offset)
-                    .ok_or(KESTREL_ERR_INVALID_ARG)?,
-                geometry.hidden,
-            )?;
-            let q_row = row_slice(
-                &q_norm,
-                token_channel
-                    .checked_add(group_offset)
-                    .ok_or(KESTREL_ERR_INVALID_ARG)?,
-                geometry.hidden,
-            )?;
-            let gate_raw = (dot_f64(k_row, q_row)? * inv_sqrt_hidden) as f32;
-            let gate_sigmoid = sigmoid_f32(signed_sqrt_gate(gate_raw));
-            let shared_start = token_channel
-                .checked_add(group_offset)
-                .ok_or(KESTREL_ERR_INVALID_ARG)?;
-            let gated_row = row_slice_mut(&mut gated, shared_start, geometry.hidden)?;
-            for dim in 0..geometry.hidden {
-                let value_value = *value
-                    .get(
-                        token_value
-                            .checked_add(dim)
-                            .ok_or(KESTREL_ERR_INVALID_ARG)?,
-                    )
-                    .ok_or(KESTREL_ERR_INVALID_ARG)?;
-                *gated_row.get_mut(dim).ok_or(KESTREL_ERR_INVALID_ARG)? =
-                    gate_sigmoid * value_value;
-            }
-        }
-    }
-    let gated_normed = grouped_rms_norm(
-        &gated,
-        geometry.tokens,
-        geometry.hc,
-        geometry.hidden,
-        &norm_conv_values,
-        inputs.eps,
-    )?;
+    let (gated, gated_normed) = project_gate(inputs, &hyper_values)?;
+    let gated_len = gated_normed.len();
     let mut out_values = try_vec_f32(gated_len)?;
     let mut token_index = 0usize;
     for seq_index in 0..seq.num_seqs {
@@ -386,6 +299,104 @@ fn compute_and_write(inputs: &PleComputeInputs<'_>) -> Result<(), KestrelStatus>
     inputs.out.write_f32(&out_values)?;
     inputs.conv_state.write_f32(&conv_state_values)?;
     Ok(())
+}
+
+fn project_gate(
+    inputs: &PleComputeInputs<'_>,
+    hyper_values: &[f32],
+) -> Result<(Vec<f32>, Vec<f32>), KestrelStatus> {
+    let geometry = inputs.geometry;
+    let embed_len = geometry
+        .tokens
+        .checked_mul(geometry.embed_dim)
+        .ok_or(KESTREL_ERR_INVALID_ARG)?;
+    if inputs.embeddings.len() != embed_len {
+        return Err(KESTREL_ERR_INVALID_ARG);
+    }
+    let norm_key_values = inputs.norm_key.read_f32()?;
+    let norm_query_values = inputs.norm_query.read_f32()?;
+    let norm_conv_values = inputs.norm_conv.read_f32()?;
+    let key = inputs
+        .key_weight
+        .matmul_rows(inputs.embeddings, geometry.tokens)?;
+    let value = inputs
+        .value_weight
+        .matmul_rows(inputs.embeddings, geometry.tokens)?;
+    let k_norm = grouped_rms_norm(
+        &key,
+        geometry.tokens,
+        geometry.hc,
+        geometry.hidden,
+        &norm_key_values,
+        inputs.eps,
+    )?;
+    let q_norm = grouped_rms_norm(
+        hyper_values,
+        geometry.tokens,
+        geometry.hc,
+        geometry.hidden,
+        &norm_query_values,
+        inputs.eps,
+    )?;
+    let gated_len = geometry
+        .tokens
+        .checked_mul(geometry.channel)
+        .ok_or(KESTREL_ERR_INVALID_ARG)?;
+    let mut gated = try_vec_f32(gated_len)?;
+    let inv_sqrt_hidden = 1.0 / (geometry.hidden as f64).sqrt();
+    for token in 0..geometry.tokens {
+        let token_channel = token
+            .checked_mul(geometry.channel)
+            .ok_or(KESTREL_ERR_INVALID_ARG)?;
+        let token_value = token
+            .checked_mul(geometry.hidden)
+            .ok_or(KESTREL_ERR_INVALID_ARG)?;
+        for stream in 0..geometry.hc {
+            let group_offset = stream
+                .checked_mul(geometry.hidden)
+                .ok_or(KESTREL_ERR_INVALID_ARG)?;
+            let k_row = row_slice(
+                &k_norm,
+                token_channel
+                    .checked_add(group_offset)
+                    .ok_or(KESTREL_ERR_INVALID_ARG)?,
+                geometry.hidden,
+            )?;
+            let q_row = row_slice(
+                &q_norm,
+                token_channel
+                    .checked_add(group_offset)
+                    .ok_or(KESTREL_ERR_INVALID_ARG)?,
+                geometry.hidden,
+            )?;
+            let gate_raw = round_f32(dot_f64(k_row, q_row)? * inv_sqrt_hidden);
+            let gate_sigmoid = sigmoid_f32(signed_sqrt_gate(gate_raw));
+            let shared_start = token_channel
+                .checked_add(group_offset)
+                .ok_or(KESTREL_ERR_INVALID_ARG)?;
+            let gated_row = row_slice_mut(&mut gated, shared_start, geometry.hidden)?;
+            for dim in 0..geometry.hidden {
+                let value_value = *value
+                    .get(
+                        token_value
+                            .checked_add(dim)
+                            .ok_or(KESTREL_ERR_INVALID_ARG)?,
+                    )
+                    .ok_or(KESTREL_ERR_INVALID_ARG)?;
+                *gated_row.get_mut(dim).ok_or(KESTREL_ERR_INVALID_ARG)? =
+                    gate_sigmoid * value_value;
+            }
+        }
+    }
+    let gated_normed = grouped_rms_norm(
+        &gated,
+        geometry.tokens,
+        geometry.hc,
+        geometry.hidden,
+        &norm_conv_values,
+        inputs.eps,
+    )?;
+    Ok((gated, gated_normed))
 }
 
 pub(crate) unsafe fn ple_forward_impl(

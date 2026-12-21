@@ -31,8 +31,7 @@ fn dequantize_row(row: &[u8], head_dim: usize, quant_kind: u32) -> Vec<f32> {
             KESTREL_GLIMMER_KV_QUANT_FP8 => {
                 for i in 0..32 {
                     out[group * 32 + i] =
-                        crate::ops_mistral5::math::e4m3_decode(row[data_start + group * 32 + i])
-                            * scale;
+                        crate::dtype::e4m3_decode(row[data_start + group * 32 + i]) * scale;
                 }
             }
             KESTREL_GLIMMER_KV_QUANT_W4 => {

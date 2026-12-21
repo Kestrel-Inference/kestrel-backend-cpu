@@ -1,3 +1,4 @@
+use crate::dtype::round_f32;
 use core::mem::size_of;
 
 use kestrel_backend_abi::*;
@@ -100,20 +101,49 @@ pub(crate) unsafe fn hyper_connection_pre_impl(
     let hc_f64 = hc_usize as f64;
     for value in &mut low {
         let scaled = (*value as f64) / hc_f64;
-        *value = silu_f32(scaled as f32);
+        *value = silu_f32(round_f32(scaled));
     }
     let mut up = up.matmul_rows(&low, tokens_usize)?;
     for value in &mut up {
         *value = sigmoid_f32(*value);
     }
+    let mixed_values = mix_channels(
+        &up,
+        &hn,
+        tokens_usize,
+        channel_usize,
+        hidden_usize,
+        hc_usize,
+    )?;
+    mixed_out.write_f32(&mixed_values)?;
+
+    if let (Some(ref inject), Some(ref inject_out_view)) = (inject_weight, inject_out) {
+        let mut inject_raw = inject.matmul_rows(&hn, tokens_usize)?;
+        for value in &mut inject_raw {
+            let scaled = round_f32((*value as f64) / hc_f64);
+            *value = 2.0 * sigmoid_f32(scaled);
+        }
+        inject_out_view.write_f32(&inject_raw)?;
+    }
+    Ok(())
+}
+
+fn mix_channels(
+    up: &[f32],
+    hn: &[f32],
+    tokens_usize: usize,
+    channel_usize: usize,
+    hidden_usize: usize,
+    hc_usize: usize,
+) -> Result<Vec<f32>, KestrelStatus> {
     let mixed_len = tokens_usize
         .checked_mul(hidden_usize)
         .ok_or(KESTREL_ERR_INVALID_ARG)?;
     let mut mixed_values = try_vec_f32(mixed_len)?;
-    let inv_hc = 1.0f64 / hc_f64;
+    let inv_hc = 1.0f64 / hc_usize as f64;
     for token in 0..tokens_usize {
-        let up_row = row_slice(&up, token * channel_usize, channel_usize)?;
-        let hn_row = row_slice(&hn, token * channel_usize, channel_usize)?;
+        let up_row = row_slice(up, token * channel_usize, channel_usize)?;
+        let hn_row = row_slice(hn, token * channel_usize, channel_usize)?;
         let mixed_row = row_slice_mut_checked(&mut mixed_values, token, hidden_usize)?;
         for (dim, mixed_value) in mixed_row.iter_mut().enumerate() {
             let mut sum = 0.0f64;
@@ -126,20 +156,10 @@ pub(crate) unsafe fn hyper_connection_pre_impl(
                 let hn_value = *hn_row.get(offset).ok_or(KESTREL_ERR_INVALID_ARG)?;
                 sum += (up_value as f64) * (hn_value as f64);
             }
-            *mixed_value = (sum * inv_hc) as f32;
+            *mixed_value = round_f32(sum * inv_hc);
         }
     }
-    mixed_out.write_f32(&mixed_values)?;
-
-    if let (Some(ref inject), Some(ref inject_out_view)) = (inject_weight, inject_out) {
-        let mut inject_raw = inject.matmul_rows(&hn, tokens_usize)?;
-        for value in &mut inject_raw {
-            let scaled = ((*value as f64) / hc_f64) as f32;
-            *value = 2.0 * sigmoid_f32(scaled);
-        }
-        inject_out_view.write_f32(&inject_raw)?;
-    }
-    Ok(())
+    Ok(mixed_values)
 }
 
 fn row_slice_mut_checked(

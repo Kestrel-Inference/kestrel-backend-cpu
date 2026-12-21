@@ -273,9 +273,11 @@ impl StoredMatrix {
     pub(crate) fn nvfp4(matrix: Nvfp4Matrix) -> Self {
         Self::Nvfp4(matrix)
     }
+}
 
-    pub(crate) fn dot_row_f64(&self, row: usize, x: &[f32]) -> Result<f64, KestrelStatus> {
-        match self {
+impl crate::matrix::RowProjection for StoredMatrix {
+    fn dot_row(&self, row: usize, x: &[f32]) -> Result<f32, KestrelStatus> {
+        let sum = match self {
             Self::Dense { rows, cols, values } => {
                 if row >= *rows || x.len() != *cols {
                     return Err(KESTREL_ERR_INVALID_ARG);
@@ -291,7 +293,8 @@ impl StoredMatrix {
             }
             Self::Native(matrix) => matrix.row_dot_f64(row, x),
             Self::Nvfp4(matrix) => matrix.row_dot_f64(row, x),
-        }
+        }?;
+        Ok(crate::dtype::round_f32(sum))
     }
 }
 

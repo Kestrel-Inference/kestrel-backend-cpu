@@ -1,7 +1,7 @@
 use kestrel_backend_abi::*;
 
+use crate::dtype::{e4m3_decode, e4m3_encode};
 use crate::dtype::{f16_bits_to_f32, f32_to_f16_bits, require_dtype};
-use crate::ops_mistral5::math::{e4m3_decode, e4m3_encode};
 use crate::view::parse_required_view;
 
 use super::{
@@ -20,28 +20,15 @@ fn qmax(quant_kind: u32) -> Result<f32, KestrelStatus> {
     }
 }
 
-fn int8_code(value: f32, scale: f32) -> u8 {
-    if scale == 0.0 || value.is_nan() {
+fn signed_code(value: f32, scale: f32, min: i8, max: i8) -> u8 {
+    if scale == 0.0 {
         return 0;
     }
     let q = (value / scale).round_ties_even();
     if q.is_nan() {
-        0
-    } else {
-        (q.clamp(-127.0, 127.0) as i8) as u8
-    }
-}
-
-fn w4_code(value: f32, scale: f32) -> u8 {
-    if scale == 0.0 || value.is_nan() {
         return 0;
     }
-    let q = (value / scale).round_ties_even();
-    if q.is_nan() {
-        0
-    } else {
-        ((q.clamp(-8.0, 7.0) as i32 as i8) as u8) & 0x0F
-    }
+    (q.clamp(f32::from(min), f32::from(max)) as i8).cast_unsigned()
 }
 
 /// Quantizes one `head_dim`-element row into the canonical block layout.
@@ -77,7 +64,7 @@ pub(super) fn quantize_row(
             KESTREL_GLIMMER_KV_QUANT_INT8 => {
                 let data = &mut output[data_start + group * 32..data_start + group * 32 + 32];
                 for (slot, &value) in data.iter_mut().zip(values.iter()) {
-                    *slot = int8_code(value, scale);
+                    *slot = signed_code(value, scale, -127, 127);
                 }
             }
             KESTREL_GLIMMER_KV_QUANT_FP8 => {
@@ -93,8 +80,8 @@ pub(super) fn quantize_row(
             KESTREL_GLIMMER_KV_QUANT_W4 => {
                 let data = &mut output[data_start + group * 16..data_start + group * 16 + 16];
                 for (pair, slot) in data.iter_mut().enumerate() {
-                    let low = w4_code(values[pair * 2], scale);
-                    let high = w4_code(values[pair * 2 + 1], scale);
+                    let low = signed_code(values[pair * 2], scale, -8, 7) & 0x0F;
+                    let high = signed_code(values[pair * 2 + 1], scale, -8, 7) & 0x0F;
                     *slot = (low & 0x0F) | ((high & 0x0F) << 4);
                 }
             }

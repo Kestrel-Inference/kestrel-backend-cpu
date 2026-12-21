@@ -1,30 +1,17 @@
+pub(super) use crate::activation::{sigmoid_f32, silu_f32};
+use crate::dtype::round_f32;
 use std::cmp::Ordering;
 
-use kestrel_backend_abi::{
-    KESTREL_DTYPE_BF16, KESTREL_DTYPE_F16, KESTREL_DTYPE_F32, KESTREL_ERR_INVALID_ARG,
-    KESTREL_ERR_OUT_OF_MEMORY, KestrelStatus,
-};
+use kestrel_backend_abi::{KESTREL_ERR_INVALID_ARG, KESTREL_ERR_OUT_OF_MEMORY, KestrelStatus};
 
-use crate::dtype::{bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits};
 use crate::util::try_vec_f32;
 use crate::view::ViewRef;
-
-pub(super) fn sigmoid_f32(value: f32) -> f32 {
-    let value = value as f64;
-    (1.0 / (1.0 + (-value).exp())) as f32
-}
-
-pub(super) fn silu_f32(value: f32) -> f32 {
-    let value = value as f64;
-    (value / (1.0 + (-value).exp())) as f32
-}
 
 pub(super) fn softplus_f32(value: f32) -> f32 {
     if value > 20.0 {
         value
     } else {
-        let value = value as f64;
-        (value.max(0.0) + (-value.abs()).exp().ln_1p()) as f32
+        crate::activation::softplus_f32(value)
     }
 }
 
@@ -32,78 +19,6 @@ pub(super) fn clamped_relu2_f32(value: f32, clamp_scale: f32) -> f32 {
     let clamped = clamp_scale * (value / clamp_scale).tanh();
     let relu = clamped.max(0.0);
     relu * relu
-}
-
-pub(super) fn dot_f64(a: &[f32], b: &[f32]) -> Result<f64, KestrelStatus> {
-    if a.len() != b.len() {
-        return Err(KESTREL_ERR_INVALID_ARG);
-    }
-    let mut sum = 0.0f64;
-    for (&left, &right) in a.iter().zip(b.iter()) {
-        sum += f64::from(left) * f64::from(right);
-    }
-    Ok(sum)
-}
-
-pub(super) fn round_to_dtype(value: f32, dtype: u32) -> f32 {
-    match dtype {
-        KESTREL_DTYPE_F32 => value,
-        KESTREL_DTYPE_F16 => f16_bits_to_f32(f32_to_f16_bits(value)),
-        KESTREL_DTYPE_BF16 => bf16_bits_to_f32(f32_to_bf16_bits(value)),
-        _ => value,
-    }
-}
-
-pub(crate) fn e4m3_decode(byte: u8) -> f32 {
-    let sign = if byte & 0x80 != 0 { -1.0f32 } else { 1.0f32 };
-    let exp = (byte >> 3) & 0x0F;
-    let frac = byte & 0x07;
-    if exp == 0 {
-        return sign * (frac as f32) / 512.0;
-    }
-    if exp == 15 && frac == 7 {
-        return f32::NAN;
-    }
-    let mantissa = 1.0 + (frac as f32) / 8.0;
-    let scale = 2.0f32.powi(i32::from(exp) - 7);
-    sign * mantissa * scale
-}
-
-pub(crate) fn e4m3_encode(value: f32) -> u8 {
-    if value.is_nan() {
-        return 0x7F;
-    }
-    let sign = if value.is_sign_negative() { 0x80 } else { 0 };
-    let magnitude = value.abs().min(448.0);
-    if magnitude == 0.0 {
-        return sign;
-    }
-    let mut low = 0u8;
-    let mut high = 0x7Eu8;
-    while low < high {
-        let mid = low + (high - low).div_ceil(2);
-        if e4m3_decode(mid) <= magnitude {
-            low = mid;
-        } else {
-            high = mid - 1;
-        }
-    }
-    let lower = low;
-    let upper = (low + 1).min(0x7E);
-    let chosen = if upper == lower {
-        lower
-    } else {
-        let low_value = e4m3_decode(lower);
-        let upper_value = e4m3_decode(upper);
-        let low_diff = magnitude - low_value;
-        let upper_diff = upper_value - magnitude;
-        if upper_diff < low_diff || (upper & 1 == 0 && upper_diff <= low_diff) {
-            upper
-        } else {
-            lower
-        }
-    };
-    sign | chosen
 }
 
 pub(super) fn upward_pow2_scale(amax: f32) -> f32 {
@@ -143,7 +58,7 @@ pub(super) fn layer_norm(
     for index in 0..width {
         let normed = (f64::from(input[index]) - mean) * rstd;
         let value = normed * f64::from(weight[index]) + f64::from(bias[index]);
-        out[index] = value as f32;
+        out[index] = round_f32(value);
     }
     Ok(out)
 }
@@ -239,4 +154,38 @@ pub(super) fn select_topk_indices(keys: &[f32], k: usize) -> Vec<usize> {
     });
     order.truncate(k);
     order
+}
+
+pub(super) struct TokenLocations {
+    pub(super) positions: Vec<usize>,
+    pub(super) slots: Vec<usize>,
+}
+
+pub(super) fn token_locations(
+    seq_slots: &ViewRef,
+    query_lens: &ViewRef,
+    positions: &ViewRef,
+    tokens: usize,
+    slots: usize,
+    max_context: usize,
+) -> Result<TokenLocations, KestrelStatus> {
+    let sequences = parse_sequences(seq_slots, query_lens, tokens, slots)?;
+    let token_positions = parse_positions(positions, tokens, max_context)?;
+    let mut token_slots = vec![0usize; tokens];
+    for &(slot, start, len) in &sequences {
+        let slot_usize = super::to_usize(u64::from(slot))?;
+        let mut previous: Option<usize> = None;
+        for token in start..start + len {
+            let position = token_positions[token];
+            if previous.is_some_and(|prev| position <= prev) {
+                return Err(KESTREL_ERR_INVALID_ARG);
+            }
+            previous = Some(position);
+            token_slots[token] = slot_usize;
+        }
+    }
+    Ok(TokenLocations {
+        positions: token_positions,
+        slots: token_slots,
+    })
 }

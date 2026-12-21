@@ -1,3 +1,5 @@
+use super::latent::LatentStep;
+use crate::dtype::round_f32;
 use kestrel_backend_abi::*;
 use kestrel_model_mistral5_ext::*;
 
@@ -5,20 +7,20 @@ use crate::dtype::{require_dtype, require_float_dtype};
 use crate::util::{read_host_slice, try_vec_f32};
 use crate::view::{parse_required_view, parse_view};
 
-use super::math::{clamped_relu2_f32, select_topk_indices, sigmoid_f32};
+use super::math::{select_topk_indices, sigmoid_f32};
 use super::{
-    M5WeightRef, check_args_header, expect_view_shape, expect_weight_shape, to_usize,
+    WeightRef, check_args_header, expect_view_shape, expect_weight_shape, to_usize,
     validate_context_stream, weight_ref,
 };
 
 struct MoeWeights<'a> {
-    gate: M5WeightRef<'a>,
-    routed_down: M5WeightRef<'a>,
-    routed_up: M5WeightRef<'a>,
-    expert_w1: Vec<M5WeightRef<'a>>,
-    expert_w2: Vec<M5WeightRef<'a>>,
-    shared_w1: M5WeightRef<'a>,
-    shared_w2: M5WeightRef<'a>,
+    gate: WeightRef<'a>,
+    routed_down: WeightRef<'a>,
+    routed_up: WeightRef<'a>,
+    expert_w1: Vec<WeightRef<'a>>,
+    expert_w2: Vec<WeightRef<'a>>,
+    shared_w1: WeightRef<'a>,
+    shared_w2: WeightRef<'a>,
 }
 
 struct MoeDims {
@@ -26,7 +28,6 @@ struct MoeDims {
     experts: usize,
     top_k: usize,
     hidden: usize,
-    latent: usize,
     expert_hidden: usize,
     shared_hidden: usize,
     bias_on_logits: bool,
@@ -40,7 +41,7 @@ pub(super) struct RouteParams {
 }
 
 pub(super) fn select_route(
-    gate: &M5WeightRef<'_>,
+    gate: &WeightRef<'_>,
     shortcut_row: &[f32],
     bias: Option<&[f32]>,
     params: &RouteParams,
@@ -77,7 +78,7 @@ pub(super) fn select_route(
     if score_sum > 0.0 {
         for (index, &expert) in selected.iter().enumerate() {
             route_weights[index] =
-                ((f64::from(scores[expert]) / score_sum) * f64::from(params.routed_scale)) as f32;
+                round_f32((f64::from(scores[expert]) / score_sum) * f64::from(params.routed_scale));
         }
     }
     Ok((selected, route_weights))
@@ -219,7 +220,6 @@ pub(crate) unsafe fn latent_moe_impl(
         experts: to_usize(u64::from(args_ref.num_experts))?,
         top_k: to_usize(u64::from(args_ref.top_k))?,
         hidden: to_usize(hidden_u)?,
-        latent: to_usize(latent_u)?,
         expert_hidden: to_usize(u64::from(args_ref.expert_hidden_size))?,
         shared_hidden: to_usize(u64::from(args_ref.shared_hidden_size))?,
         bias_on_logits,
@@ -228,9 +228,35 @@ pub(crate) unsafe fn latent_moe_impl(
     if dims.tokens == 0 {
         return Ok(());
     }
-    let ffn_values = ffn_input.read_f32()?;
-    let shortcut_values = shortcut.read_f32()?;
-    let norm_values = routed_norm.read_f32()?;
+    let values = LatentInputs {
+        ffn: ffn_input.read_f32()?,
+        shortcut: shortcut.read_f32()?,
+        norm: routed_norm.read_f32()?,
+        bias,
+    };
+    let result = latent_experts(args_ref, &dims, &weights, values)?;
+    out.write_f32(&result)
+}
+
+struct LatentInputs {
+    ffn: Vec<f32>,
+    shortcut: Vec<f32>,
+    norm: Vec<f32>,
+    bias: Option<Vec<f32>>,
+}
+
+fn latent_experts(
+    args_ref: &KestrelMistral5LatentMoeArgs,
+    dims: &MoeDims,
+    weights: &MoeWeights<'_>,
+    values: LatentInputs,
+) -> Result<Vec<f32>, KestrelStatus> {
+    let LatentInputs {
+        ffn: ffn_values,
+        shortcut: shortcut_values,
+        norm: norm_values,
+        bias,
+    } = values;
     let mut out_values = try_vec_f32(
         dims.tokens
             .checked_mul(dims.hidden)
@@ -242,9 +268,13 @@ pub(crate) unsafe fn latent_moe_impl(
         bias_on_logits: dims.bias_on_logits,
         routed_scale: args_ref.routed_scale,
     };
-    let mut latent = try_vec_f32(dims.latent)?;
-    let mut acc = try_vec_f32(dims.latent)?;
-    let mut mid = try_vec_f32(dims.expert_hidden.max(dims.shared_hidden))?;
+    let mut step = LatentStep::new(
+        &norm_values,
+        dims.expert_hidden,
+        dims.shared_hidden,
+        args_ref.clamp_scale,
+        args_ref.eps,
+    )?;
     for token in 0..dims.tokens {
         let hidden_base = token
             .checked_mul(dims.hidden)
@@ -253,49 +283,23 @@ pub(crate) unsafe fn latent_moe_impl(
         let ffn_row = &ffn_values[hidden_base..hidden_base + dims.hidden];
         let (selected, route_weights) =
             select_route(&weights.gate, shortcut_row, bias.as_deref(), &route_params)?;
-        let latent_input = weights.routed_down.matmul_rows(shortcut_row, 1)?;
-        latent.copy_from_slice(&latent_input);
-        for value in acc.iter_mut() {
-            *value = 0.0;
-        }
+        step.begin(&weights.routed_down, shortcut_row)?;
         for (index, &expert) in selected.iter().enumerate() {
-            let hidden_mid = weights.expert_w1[expert].matmul_rows(&latent, 1)?;
-            for value_index in 0..dims.expert_hidden {
-                mid[value_index] = clamped_relu2_f32(hidden_mid[value_index], args_ref.clamp_scale);
-            }
-            let expert_out =
-                weights.expert_w2[expert].matmul_rows(&mid[..dims.expert_hidden], 1)?;
-            let weight = route_weights[index];
-            for latent_index in 0..dims.latent {
-                acc[latent_index] = (f64::from(acc[latent_index])
-                    + f64::from(weight) * f64::from(expert_out[latent_index]))
-                    as f32;
-            }
+            step.accumulate(
+                &weights.expert_w1[expert],
+                &weights.expert_w2[expert],
+                route_weights[index],
+            )?;
         }
-        let mut sum_squares = 0.0f64;
-        for &value in &acc {
-            sum_squares += f64::from(value) * f64::from(value);
-        }
-        let rstd = 1.0 / (sum_squares / dims.latent as f64 + f64::from(args_ref.eps)).sqrt();
-        let mut normed = try_vec_f32(dims.latent)?;
-        for latent_index in 0..dims.latent {
-            normed[latent_index] = ((f64::from(acc[latent_index]) * rstd)
-                * f64::from(norm_values[latent_index])) as f32;
-        }
-        let routed_out = weights.routed_up.matmul_rows(&normed, 1)?;
-        let shared_mid_raw = weights.shared_w1.matmul_rows(ffn_row, 1)?;
-        for value_index in 0..dims.shared_hidden {
-            mid[value_index] = clamped_relu2_f32(shared_mid_raw[value_index], args_ref.clamp_scale);
-        }
-        let shared_out = weights
-            .shared_w2
-            .matmul_rows(&mid[..dims.shared_hidden], 1)?;
-        for d in 0..dims.hidden {
-            let value = f64::from(routed_out[d]) + f64::from(shared_out[d]);
-            out_values[hidden_base + d] = value as f32;
-        }
+        step.finish(
+            &weights.routed_up,
+            &weights.shared_w1,
+            &weights.shared_w2,
+            ffn_row,
+            &mut out_values[hidden_base..hidden_base + dims.hidden],
+        )?;
     }
-    out.write_f32(&out_values)
+    Ok(out_values)
 }
 
 pub(crate) unsafe extern "C" fn api_latent_moe(

@@ -6,7 +6,8 @@ use crate::dtype::{require_dtype, require_float_dtype};
 use crate::util::{guard, try_vec_f32, try_vec_u32};
 use crate::view::{parse_required_view, parse_view};
 
-use crate::ops_qwen4::{to_usize, validate_context_stream};
+use crate::handles::validate_context_stream_owned as validate_context_stream;
+use crate::util::to_usize;
 
 struct TopkDims {
     rows: usize,
@@ -22,11 +23,11 @@ fn normalize_logit(value: f32) -> f32 {
     }
 }
 
-fn select_row(logits: &[f32], vocab: usize, k: usize, indices: &mut [u32], values: &mut [f32]) {
+fn select_row(logits: &[f32], vocab: u32, k: usize, indices: &mut [u32], values: &mut [f32]) {
     let mut top: Vec<(f32, u32)> = Vec::new();
     if k <= 64 {
         top.reserve(k);
-        for (index, &raw) in logits.iter().take(vocab).enumerate() {
+        for (index, &raw) in (0..vocab).zip(logits) {
             let value = normalize_logit(raw);
             if top.len() == k && value <= top[k - 1].0 {
                 continue;
@@ -36,20 +37,18 @@ fn select_row(logits: &[f32], vocab: usize, k: usize, indices: &mut [u32], value
                 .position(|&(existing, _)| value > existing)
                 .unwrap_or(top.len());
             if position < k {
-                top.insert(position, (value, index as u32));
+                top.insert(position, (value, index));
                 if top.len() > k {
                     top.pop();
                 }
             }
         }
     } else {
-        let mut all: Vec<(f32, u32)> = Vec::with_capacity(vocab);
+        let mut all: Vec<(f32, u32)> = Vec::with_capacity(logits.len());
         all.extend(
-            logits
-                .iter()
-                .take(vocab)
-                .enumerate()
-                .map(|(index, &value)| (normalize_logit(value), index as u32)),
+            (0..vocab)
+                .zip(logits)
+                .map(|(index, &value)| (normalize_logit(value), index)),
         );
         all.sort_unstable_by(|left, right| {
             right
@@ -139,7 +138,7 @@ pub(crate) unsafe fn topk_impl(
         let output_row = row * dims.k;
         select_row(
             input_row,
-            dims.vocab,
+            args_ref.vocab,
             dims.k,
             &mut indices[output_row..output_row + dims.k],
             &mut values[output_row..output_row + dims.k],

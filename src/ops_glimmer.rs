@@ -1,8 +1,11 @@
-use core::mem::size_of;
+use crate::handles::validate_context_stream_owned as validate_context_stream;
+use crate::util::check_args_header;
+use crate::util::to_usize;
+use crate::view::expect_view_shape as expect_shape;
 
 use kestrel_backend_abi::{
     KESTREL_DTYPE_UINT8, KESTREL_DTYPE_UINT32, KESTREL_ERR_INVALID_ARG, KESTREL_ERR_OUT_OF_MEMORY,
-    KESTREL_OK, KestrelContext, KestrelStatus, KestrelStream,
+    KESTREL_OK, KestrelContext, KestrelStatus,
 };
 use kestrel_model_glimmer_ext::*;
 
@@ -18,31 +21,6 @@ pub(crate) use attention::api_paged_attention_quant;
 pub(crate) use kv_quant::api_kv_write_quant;
 pub(crate) use softcap::api_logit_softcap;
 
-pub(super) unsafe fn validate_context_stream(
-    context: *mut KestrelContext,
-    stream: *mut KestrelStream,
-) -> Result<(), KestrelStatus> {
-    unsafe { crate::ops_qwen4::validate_context_stream(context, stream) }
-}
-
-pub(super) fn check_args_header<T>(
-    args: *const T,
-    struct_size: u32,
-    flags: u32,
-    allowed_flags: u32,
-) -> Result<(), KestrelStatus> {
-    if args.is_null() {
-        return Err(KESTREL_ERR_INVALID_ARG);
-    }
-    if (struct_size as usize) < size_of::<T>() {
-        return Err(KESTREL_ERR_INVALID_ARG);
-    }
-    if flags & !allowed_flags != 0 {
-        return Err(KESTREL_ERR_INVALID_ARG);
-    }
-    Ok(())
-}
-
 pub(super) fn require_owned(
     view: &ViewRef,
     context: *mut KestrelContext,
@@ -52,14 +30,6 @@ pub(super) fn require_owned(
     } else {
         Err(KESTREL_ERR_INVALID_ARG)
     }
-}
-
-pub(super) fn expect_shape(view: &ViewRef, expected: &[u64]) -> Result<(), KestrelStatus> {
-    crate::ops_qwen4::expect_view_shape(view, expected)
-}
-
-pub(super) fn to_usize(value: u64) -> Result<usize, KestrelStatus> {
-    crate::ops_qwen4::to_usize(value)
 }
 
 pub(super) fn require_u8_cache(view: &ViewRef) -> Result<(), KestrelStatus> {

@@ -7,9 +7,16 @@ use crate::dtype::{require_dtype, require_float_dtype};
 use crate::util::{guard, try_vec_f32, try_vec_u32};
 use crate::view::{ViewRef, parse_required_view, parse_view};
 
-use crate::ops_qwen4::{
-    WeightRef, expect_weight_shape, to_usize, validate_context_stream, weight_ref,
-};
+use crate::handles::validate_context_stream_owned as validate_context_stream;
+use crate::matrix::{WeightRef, expect_weight_shape, weight_ref};
+use crate::util::to_usize;
+
+struct SelectorRow<'a> {
+    hidden_row: &'a [f32],
+    unary_row: &'a [f32],
+    candidate_row: &'a [u32],
+    uniforms_row: Option<f32>,
+}
 
 struct SelectorDims {
     rows: usize,
@@ -109,20 +116,20 @@ fn validate_selector(
     })
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Keep operation parameters in backend contract order"
-)]
 fn select_row(
     dims: &SelectorDims,
-    hidden_row: &[f32],
-    unary_row: &[f32],
-    candidate_row: &[u32],
+    row: SelectorRow<'_>,
     predecessor: &WeightRef<'_>,
     predecessor_id: usize,
     successor: &WeightRef<'_>,
-    uniforms_row: Option<f32>,
 ) -> Result<(usize, Vec<f32>), KestrelStatus> {
+    let SelectorRow {
+        hidden_row,
+        unary_row,
+        candidate_row,
+        uniforms_row,
+    } = row;
+
     let rank = dims.rank;
     let topk = dims.topk;
     let mut pred_row = try_vec_f32(rank)?;
@@ -263,13 +270,15 @@ pub(crate) unsafe fn dflash2_selector_impl(
         let uniform = uniforms.as_ref().map(|values| values[row]);
         let (chosen, q_row) = select_row(
             &dims,
-            hidden_row,
-            unary_row,
-            candidate_row,
+            SelectorRow {
+                hidden_row,
+                unary_row,
+                candidate_row,
+                uniforms_row: uniform,
+            },
             &predecessor,
             predecessor_id,
             &successor,
-            uniform,
         )?;
         proposals[row] = candidate_row[chosen];
         q_values[row * dims.topk..(row + 1) * dims.topk].copy_from_slice(&q_row);

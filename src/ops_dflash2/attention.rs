@@ -1,3 +1,4 @@
+use crate::dtype::round_f32;
 use core::mem::size_of;
 
 use kestrel_backend_abi::*;
@@ -7,7 +8,8 @@ use crate::dtype::{require_dtype, require_float_dtype};
 use crate::util::{guard, try_vec_f32};
 use crate::view::{ViewRef, parse_required_view};
 
-use super::super::ops_qwen4::{to_usize, validate_context_stream};
+use crate::handles::validate_context_stream_owned as validate_context_stream;
+use crate::util::to_usize;
 
 struct AttentionDims {
     tokens: usize,
@@ -146,7 +148,7 @@ impl RowAttention<'_> {
             let mut have_score = false;
             let mut sum = 0.0_f64;
             for k in start..=position {
-                let slot = (k % dims.ring_size as u64) as usize;
+                let slot = to_usize(k % dims.ring_size as u64)?;
                 let kv_base = (slot * dims.kv_heads + kvh) * hd;
                 let mut dot = 0.0_f64;
                 for dim in 0..hd {
@@ -181,7 +183,7 @@ impl RowAttention<'_> {
                 0.0
             };
             for (dim, &value) in accum.iter().enumerate() {
-                out_values[q_base + dim] = (value * inv_sum) as f32;
+                out_values[q_base + dim] = round_f32(value * inv_sum);
             }
             accum.fill(0.0);
         }

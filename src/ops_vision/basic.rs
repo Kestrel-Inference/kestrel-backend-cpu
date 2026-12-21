@@ -1,3 +1,4 @@
+use crate::dtype::round_f32;
 use kestrel_backend_abi::*;
 use kestrel_vision_ext::*;
 
@@ -105,7 +106,7 @@ fn normalize_patchify_impl(
                                 channel * pixels_per_patch + spatial * temporal_usize + t
                             }
                         };
-                        out[patch_base + offset] = normalized as f32;
+                        out[patch_base + offset] = round_f32(normalized);
                     }
                 }
             }
@@ -213,7 +214,7 @@ fn layernorm_impl(
             let beta = bias_values
                 .as_ref()
                 .map_or(0.0, |values| f64::from(values[col]));
-            out_row[col] = (centered * f64::from(weight_values[col]) + beta) as f32;
+            out_row[col] = round_f32(centered * f64::from(weight_values[col]) + beta);
         }
     }
     out.write_f32(&out_values)
@@ -258,9 +259,9 @@ fn gelu_impl(
         let x = f64::from(*value);
         *value = if tanh_approx {
             let inner = SQRT_2_OVER_PI * (x + 0.044715 * x * x * x);
-            (0.5 * x * (1.0 + inner.tanh())) as f32
+            round_f32(0.5 * x * (1.0 + inner.tanh()))
         } else {
-            (0.5 * x * (1.0 + erf_f64(x / std::f64::consts::SQRT_2))) as f32
+            round_f32(0.5 * x * (1.0 + erf_f64(x / std::f64::consts::SQRT_2)))
         };
     }
     out.write_f32(&values)
@@ -349,8 +350,8 @@ fn rope_2d_impl(
                     };
                     let x0 = f64::from(values[off0]);
                     let x1 = f64::from(values[off1]);
-                    values[off0] = (x0 * c - x1 * s) as f32;
-                    values[off1] = (x1 * c + x0 * s) as f32;
+                    values[off0] = round_f32(x0 * c - x1 * s);
+                    values[off1] = round_f32(x1 * c + x0 * s);
                 }
             }
         }

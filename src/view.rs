@@ -310,3 +310,10 @@ impl ViewRef {
         Ok(())
     }
 }
+
+pub(crate) fn expect_view_shape(view: &ViewRef, expected: &[u64]) -> Result<(), KestrelStatus> {
+    if view.shape() != expected {
+        return Err(KESTREL_ERR_INVALID_ARG);
+    }
+    Ok(())
+}

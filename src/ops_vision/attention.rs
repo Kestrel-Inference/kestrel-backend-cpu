@@ -1,3 +1,4 @@
+use crate::dtype::round_f32;
 use kestrel_backend_abi::*;
 use kestrel_vision_ext::*;
 
@@ -20,10 +21,6 @@ struct SdpaGeometry {
     cu_seqlens: Vec<usize>,
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Keep operation parameters in backend contract order"
-)]
 fn validate_sdpa(
     args: &KestrelVisionVarlenSdpaArgs,
     q: &crate::view::ViewRef,
@@ -123,7 +120,10 @@ fn varlen_sdpa_impl(
     require_float_compute_views(&[&q, &k, &v, &out])?;
     require_dtype(&cu_seqlens, KESTREL_DTYPE_INT32)?;
     let geometry = validate_sdpa(args_ref, &q, &k, &v, &out, &cu_seqlens)?;
-    if out.overlaps(&q) || out.overlaps(&k) || out.overlaps(&v) || out.overlaps(&cu_seqlens) {
+    if [&q, &k, &v, &cu_seqlens]
+        .iter()
+        .any(|input| out.overlaps(input))
+    {
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     if geometry.total_tokens == 0 {
@@ -132,18 +132,7 @@ fn varlen_sdpa_impl(
     let q_values = q.read_f32()?;
     let k_values = k.read_f32()?;
     let v_values = v.read_f32()?;
-    let q_width = geometry.num_q_heads * geometry.head_dim;
-    let kv_width = geometry.num_kv_heads * geometry.head_dim;
-    let total_out = geometry
-        .total_tokens
-        .checked_mul(q_width)
-        .ok_or(KESTREL_ERR_INVALID_ARG)?;
-    if q_values.len() != total_out
-        || k_values.len() != geometry.total_tokens * kv_width
-        || v_values.len() != geometry.total_tokens * kv_width
-    {
-        return Err(KESTREL_ERR_INVALID_ARG);
-    }
+    let total_out = sdpa_layout(&geometry, &q_values, &k_values, &v_values)?;
     let mut out_values = try_vec_f32(total_out)?;
     let causal = args_ref.flags & KESTREL_VISION_SDPA_FLAG_CAUSAL != 0;
     let scale = f64::from(args_ref.softmax_scale);
@@ -186,12 +175,7 @@ fn varlen_sdpa_impl(
                         max_score = score;
                     }
                 }
-                let mut sum = 0.0_f64;
-                for key in start..visible_end {
-                    let weight = (scores[key - start] - max_score).exp();
-                    scores[key - start] = weight;
-                    sum += weight;
-                }
+                let sum = exponentiate(&mut scores[..visible_end - start], max_score);
                 accum.fill(0.0);
                 if sum > 0.0 && sum.is_finite() {
                     for key in start..visible_end {
@@ -205,7 +189,7 @@ fn varlen_sdpa_impl(
                         }
                     }
                     for dim in 0..d {
-                        out_values[q_base + dim] = (accum[dim] / sum) as f32;
+                        out_values[q_base + dim] = round_f32(accum[dim] / sum);
                     }
                 } else {
                     for dim in 0..d {
@@ -216,6 +200,36 @@ fn varlen_sdpa_impl(
         }
     }
     out.write_f32(&out_values)
+}
+
+fn exponentiate(scores: &mut [f64], max_score: f64) -> f64 {
+    let mut sum = 0.0;
+    for score in scores {
+        *score = (*score - max_score).exp();
+        sum += *score;
+    }
+    sum
+}
+
+fn sdpa_layout(
+    geometry: &SdpaGeometry,
+    q_values: &[f32],
+    k_values: &[f32],
+    v_values: &[f32],
+) -> Result<usize, KestrelStatus> {
+    let q_width = geometry.num_q_heads * geometry.head_dim;
+    let kv_width = geometry.num_kv_heads * geometry.head_dim;
+    let total_out = geometry
+        .total_tokens
+        .checked_mul(q_width)
+        .ok_or(KESTREL_ERR_INVALID_ARG)?;
+    if q_values.len() != total_out
+        || k_values.len() != geometry.total_tokens * kv_width
+        || v_values.len() != geometry.total_tokens * kv_width
+    {
+        return Err(KESTREL_ERR_INVALID_ARG);
+    }
+    Ok(total_out)
 }
 
 pub(crate) unsafe extern "C" fn api_vision_varlen_sdpa(

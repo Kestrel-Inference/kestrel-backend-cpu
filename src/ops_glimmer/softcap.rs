@@ -1,3 +1,4 @@
+use crate::dtype::round_f32;
 use kestrel_backend_abi::*;
 
 use crate::view::parse_required_view;
@@ -50,7 +51,7 @@ fn logit_softcap_impl(
     let multiplier = f64::from(args_ref.multiplier);
     for value in &mut values {
         let scaled = f64::from(*value) * multiplier / cap;
-        *value = (cap * scaled.tanh()) as f32;
+        *value = round_f32(cap * scaled.tanh());
     }
     out.write_f32(&values)
 }

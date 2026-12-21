@@ -1,3 +1,6 @@
+pub(crate) mod batch;
+use crate::dtype::round_f32;
+use batch::PagedBatch;
 use core::mem::size_of;
 
 use kestrel_backend_abi::*;
@@ -94,6 +97,12 @@ pub(crate) unsafe fn kv_cache_write_impl(
     {
         return Err(KESTREL_ERR_INVALID_ARG);
     }
+
+    // Slots are linear indices into [block, offset, head, dim].
+    // Tensor lengths above bound both the products and the row ends.
+    let width = num_kv_heads_usize
+        .checked_mul(head_dim_usize)
+        .ok_or(KESTREL_ERR_INVALID_ARG)?;
     for (token, &slot) in slots.iter().enumerate() {
         if slot < 0 {
             continue;
@@ -102,39 +111,12 @@ pub(crate) unsafe fn kv_cache_write_impl(
         if slot_u64 >= total_slots {
             return Err(KESTREL_ERR_INVALID_ARG);
         }
-        let block = slot_u64 / block_size;
-        let offset = slot_u64 % block_size;
-        let block_usize = usize::try_from(block).map_err(|_| KESTREL_ERR_INVALID_ARG)?;
-        let offset_usize = usize::try_from(offset).map_err(|_| KESTREL_ERR_INVALID_ARG)?;
-        let cache_slot = block_usize
-            .checked_mul(block_size_usize)
-            .and_then(|value| value.checked_add(offset_usize))
-            .ok_or(KESTREL_ERR_INVALID_ARG)?;
-        let token_base = token
-            .checked_mul(num_kv_heads_usize)
-            .and_then(|value| value.checked_mul(head_dim_usize))
-            .ok_or(KESTREL_ERR_INVALID_ARG)?;
-        for head in 0..num_kv_heads_usize {
-            let cache_base = cache_slot
-                .checked_mul(num_kv_heads_usize)
-                .and_then(|value| value.checked_add(head))
-                .and_then(|value| value.checked_mul(head_dim_usize))
-                .ok_or(KESTREL_ERR_INVALID_ARG)?;
-            let token_head = token_base
-                .checked_add(
-                    head.checked_mul(head_dim_usize)
-                        .ok_or(KESTREL_ERR_INVALID_ARG)?,
-                )
-                .ok_or(KESTREL_ERR_INVALID_ARG)?;
-            for dim in 0..head_dim_usize {
-                let src = token_head.checked_add(dim).ok_or(KESTREL_ERR_INVALID_ARG)?;
-                let dst = cache_base.checked_add(dim).ok_or(KESTREL_ERR_INVALID_ARG)?;
-                let k_value = *k_values.get(src).ok_or(KESTREL_ERR_INVALID_ARG)?;
-                let v_value = *v_values.get(src).ok_or(KESTREL_ERR_INVALID_ARG)?;
-                *k_cache_values.get_mut(dst).ok_or(KESTREL_ERR_INVALID_ARG)? = k_value;
-                *v_cache_values.get_mut(dst).ok_or(KESTREL_ERR_INVALID_ARG)? = v_value;
-            }
-        }
+
+        let cache_slot = usize::try_from(slot).map_err(|_| KESTREL_ERR_INVALID_ARG)?;
+        let src = token * width;
+        let dst = cache_slot * width;
+        k_cache_values[dst..dst + width].copy_from_slice(&k_values[src..src + width]);
+        v_cache_values[dst..dst + width].copy_from_slice(&v_values[src..src + width]);
     }
     k_cache.write_f32(&k_cache_values)?;
     v_cache.write_f32(&v_cache_values)
@@ -233,33 +215,7 @@ impl AttentionCtx<'_> {
                 }
                 scores.push(dot * self.scale);
             }
-            let max_score = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let mut sum = 0.0f64;
-            if max_score == f64::INFINITY {
-                let mut infinite_count = 0usize;
-                for score in &mut scores {
-                    if *score == f64::INFINITY {
-                        *score = 1.0;
-                        infinite_count += 1;
-                    } else {
-                        *score = 0.0;
-                    }
-                }
-                sum = infinite_count as f64;
-            } else if max_score == f64::NEG_INFINITY {
-                scores.fill(1.0);
-                sum = count as f64;
-            } else {
-                for score in &mut scores {
-                    let weight = (*score - max_score).exp();
-                    *score = weight;
-                    sum += weight;
-                }
-                if !(sum > 0.0 && sum.is_finite()) {
-                    scores.fill(1.0);
-                    sum = count as f64;
-                }
-            }
+            let sum = attention_weights(&mut scores);
             let mut accum = Vec::new();
             accum
                 .try_reserve_exact(self.hd)
@@ -285,7 +241,7 @@ impl AttentionCtx<'_> {
                 .get_mut(q_base..out_end)
                 .ok_or(KESTREL_ERR_INVALID_ARG)?;
             for dim in 0..self.hd {
-                out_slice[dim] = accum[dim] as f32;
+                out_slice[dim] = round_f32(accum[dim]);
             }
         }
         Ok(())
@@ -320,27 +276,7 @@ pub(crate) unsafe fn attention_impl(
     if args_ref.q.buffer == args_ref.out.buffer {
         return Err(KESTREL_ERR_INVALID_ARG);
     }
-    require_float_dtype(&q)?;
-    require_float_dtype(&k_cache)?;
-    require_float_dtype(&v_cache)?;
-    require_float_dtype(&out)?;
-    if out.dtype() != q.dtype() || k_cache.dtype() != q.dtype() || v_cache.dtype() != q.dtype() {
-        return Err(KESTREL_ERR_INVALID_ARG);
-    }
-    if q.rank() != 3
-        || out.rank() != 3
-        || k_cache.rank() != 4
-        || v_cache.rank() != 4
-        || block_table.rank() != 2
-        || seq_lens_view.rank() != 1
-    {
-        return Err(KESTREL_ERR_INVALID_ARG);
-    }
-    if q.shape() != out.shape() || k_cache.shape() != v_cache.shape() {
-        return Err(KESTREL_ERR_INVALID_ARG);
-    }
-    require_dtype(&block_table, KESTREL_DTYPE_INT32)?;
-    require_dtype(&seq_lens_view, KESTREL_DTYPE_UINT32)?;
+    validate_views([&q, &k_cache, &v_cache, &out, &block_table, &seq_lens_view])?;
     let nq_u = args_ref.num_q_heads;
     let nkv_u = args_ref.num_kv_heads;
     let hd_u = args_ref.head_dim;
@@ -364,83 +300,23 @@ pub(crate) unsafe fn attention_impl(
         return Err(KESTREL_ERR_INVALID_ARG);
     }
     let num_tokens_u = q.shape()[0];
-    let num_seqs_u = seq_lens_view.shape()[0];
-    if block_table.shape()[0] != num_seqs_u {
-        return Err(KESTREL_ERR_INVALID_ARG);
-    }
-    let max_blocks_u = block_table.shape()[1];
     let num_blocks = k_cache.shape()[0];
-    let seq_lens = seq_lens_view.read_u32()?;
-    let num_seqs = usize::try_from(num_seqs_u).map_err(|_| KESTREL_ERR_INVALID_ARG)?;
     let num_tokens = usize::try_from(num_tokens_u).map_err(|_| KESTREL_ERR_INVALID_ARG)?;
-    let max_blocks = usize::try_from(max_blocks_u).map_err(|_| KESTREL_ERR_INVALID_ARG)?;
-    if seq_lens.len() != num_seqs {
-        return Err(KESTREL_ERR_INVALID_ARG);
-    }
     let query_lens = if decode {
         None
     } else {
         let query_lens_view = unsafe { parse_required_view(&args_ref.query_lens)? };
         require_dtype(&query_lens_view, KESTREL_DTYPE_UINT32)?;
-        if query_lens_view.rank() != 1 || query_lens_view.shape()[0] != num_seqs_u {
-            return Err(KESTREL_ERR_INVALID_ARG);
-        }
-        Some(query_lens_view.read_u32()?)
+        Some(query_lens_view)
     };
-    let block_table_values = block_table.read_i32()?;
-    let table_len = num_seqs
-        .checked_mul(max_blocks)
-        .ok_or(KESTREL_ERR_INVALID_ARG)?;
-    if block_table_values.len() != table_len {
-        return Err(KESTREL_ERR_INVALID_ARG);
-    }
-    let max_kv = max_blocks_u
-        .checked_mul(block_size)
-        .ok_or(KESTREL_ERR_INVALID_ARG)?;
-    if let Some(ref query_lens_values) = query_lens {
-        if query_lens_values.len() != num_seqs {
-            return Err(KESTREL_ERR_INVALID_ARG);
-        }
-        let mut total_query = 0u64;
-        for seq in 0..num_seqs {
-            let seq_len = *seq_lens.get(seq).ok_or(KESTREL_ERR_INVALID_ARG)? as u64;
-            let query_len = *query_lens_values.get(seq).ok_or(KESTREL_ERR_INVALID_ARG)? as u64;
-            if seq_len < query_len || seq_len > max_kv {
-                return Err(KESTREL_ERR_INVALID_ARG);
-            }
-            total_query = total_query
-                .checked_add(query_len)
-                .ok_or(KESTREL_ERR_INVALID_ARG)?;
-        }
-        if total_query != num_tokens_u {
-            return Err(KESTREL_ERR_INVALID_ARG);
-        }
-    } else {
-        if num_tokens_u != num_seqs_u {
-            return Err(KESTREL_ERR_INVALID_ARG);
-        }
-        for seq in 0..num_seqs {
-            let seq_len = *seq_lens.get(seq).ok_or(KESTREL_ERR_INVALID_ARG)? as u64;
-            if seq_len == 0 || seq_len > max_kv {
-                return Err(KESTREL_ERR_INVALID_ARG);
-            }
-        }
-    }
-    for seq in 0..num_seqs {
-        let seq_len = *seq_lens.get(seq).ok_or(KESTREL_ERR_INVALID_ARG)? as u64;
-        let needed =
-            usize::try_from(seq_len.div_ceil(block_size)).map_err(|_| KESTREL_ERR_INVALID_ARG)?;
-        let row = seq.checked_mul(max_blocks).ok_or(KESTREL_ERR_INVALID_ARG)?;
-        for block in 0..needed {
-            let index = row.checked_add(block).ok_or(KESTREL_ERR_INVALID_ARG)?;
-            let block_id = *block_table_values
-                .get(index)
-                .ok_or(KESTREL_ERR_INVALID_ARG)?;
-            if block_id < 0 || block_id as u64 >= num_blocks {
-                return Err(KESTREL_ERR_INVALID_ARG);
-            }
-        }
-    }
+    let batch = PagedBatch::read(
+        &block_table,
+        &seq_lens_view,
+        query_lens.as_ref(),
+        num_tokens_u,
+        block_size,
+        num_blocks,
+    )?;
     if num_tokens == 0 {
         return Ok(());
     }
@@ -486,40 +362,43 @@ pub(crate) unsafe fn attention_impl(
         slot_stride,
         block_stride,
         scale: args_ref.softmax_scale as f64,
-        block_table: &block_table_values,
+        block_table: &batch.table,
         q: &q_values,
         k_cache: &k_cache_values,
         v_cache: &v_cache_values,
     };
-    if decode {
-        for seq in 0..num_seqs {
-            let seq_len = *seq_lens.get(seq).ok_or(KESTREL_ERR_INVALID_ARG)? as u64;
-            let abs_pos = seq_len - 1;
-            let seq_row = seq.checked_mul(max_blocks).ok_or(KESTREL_ERR_INVALID_ARG)?;
-            attention.attend_token(&mut out_values, seq_row, seq, abs_pos, seq_len)?;
-        }
-    } else {
-        let query_lens_values = query_lens.as_ref().ok_or(KESTREL_ERR_INVALID_ARG)?;
-        let mut token_cursor = 0usize;
-        for seq in 0..num_seqs {
-            let seq_len = *seq_lens.get(seq).ok_or(KESTREL_ERR_INVALID_ARG)? as u64;
-            let query_len = *query_lens_values.get(seq).ok_or(KESTREL_ERR_INVALID_ARG)? as u64;
-            let seq_row = seq.checked_mul(max_blocks).ok_or(KESTREL_ERR_INVALID_ARG)?;
-            for offset in 0..query_len {
-                let token = token_cursor;
-                token_cursor = token_cursor.checked_add(1).ok_or(KESTREL_ERR_INVALID_ARG)?;
-                if token >= num_tokens {
-                    return Err(KESTREL_ERR_INVALID_ARG);
-                }
-                let abs_pos = seq_len
-                    .checked_sub(query_len)
-                    .and_then(|value| value.checked_add(offset))
-                    .ok_or(KESTREL_ERR_INVALID_ARG)?;
-                attention.attend_token(&mut out_values, seq_row, token, abs_pos, seq_len)?;
-            }
-        }
-    }
+
+    batch.for_each_token(|seq_row, token, pos, len| {
+        attention.attend_token(&mut out_values, seq_row, token, pos, len)
+    })?;
     out.write_f32(&out_values)
+}
+
+fn validate_views(
+    [q, k_cache, v_cache, out, block_table, seq_lens_view]: [&crate::view::ViewRef; 6],
+) -> Result<(), KestrelStatus> {
+    require_float_dtype(q)?;
+    require_float_dtype(k_cache)?;
+    require_float_dtype(v_cache)?;
+    require_float_dtype(out)?;
+    if out.dtype() != q.dtype() || k_cache.dtype() != q.dtype() || v_cache.dtype() != q.dtype() {
+        return Err(KESTREL_ERR_INVALID_ARG);
+    }
+    if q.rank() != 3
+        || out.rank() != 3
+        || k_cache.rank() != 4
+        || v_cache.rank() != 4
+        || block_table.rank() != 2
+        || seq_lens_view.rank() != 1
+    {
+        return Err(KESTREL_ERR_INVALID_ARG);
+    }
+    if q.shape() != out.shape() || k_cache.shape() != v_cache.shape() {
+        return Err(KESTREL_ERR_INVALID_ARG);
+    }
+    require_dtype(block_table, KESTREL_DTYPE_INT32)?;
+    require_dtype(seq_lens_view, KESTREL_DTYPE_UINT32)?;
+    Ok(())
 }
 
 pub(crate) unsafe extern "C" fn api_kv_cache_write(
@@ -559,4 +438,37 @@ pub(crate) unsafe extern "C" fn api_paged_attention_decode(
             Err(status) => status,
         },
     )
+}
+
+/// Exponentiate in place. Both paged attention paths share the same nonfinite-score policy.
+pub(crate) fn attention_weights(scores: &mut [f64]) -> f64 {
+    let count = scores.len();
+    let max_score = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut sum = 0.0f64;
+    if max_score == f64::INFINITY {
+        let mut infinite_count = 0usize;
+        for score in scores.iter_mut() {
+            if *score == f64::INFINITY {
+                *score = 1.0;
+                infinite_count += 1;
+            } else {
+                *score = 0.0;
+            }
+        }
+        sum = infinite_count as f64;
+    } else if max_score == f64::NEG_INFINITY {
+        scores.fill(1.0);
+        sum = count as f64;
+    } else {
+        for score in scores.iter_mut() {
+            let weight = (*score - max_score).exp();
+            *score = weight;
+            sum += weight;
+        }
+        if !(sum > 0.0 && sum.is_finite()) {
+            scores.fill(1.0);
+            sum = count as f64;
+        }
+    }
+    sum
 }

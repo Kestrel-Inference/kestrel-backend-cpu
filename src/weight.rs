@@ -380,7 +380,7 @@ fn prepare_native_weight(
         || view.quant.storage_dtype != KESTREL_DTYPE_UINT8
         || view.quant.scale_dtype != KESTREL_DTYPE_UNKNOWN
         || view.quant.zero_point_dtype != KESTREL_DTYPE_UNKNOWN
-        || view.quant.group_size != format.block_elements() as u32
+        || view.quant.group_size as usize != format.block_elements()
         || view.quant.flags != 0
         || view.quant.reserved0 != 0
         || view.dtype != KESTREL_DTYPE_UINT8

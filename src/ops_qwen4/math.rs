@@ -1,21 +1,8 @@
+pub(crate) use crate::activation::{sigmoid_f32, silu_f32, softplus_f32};
+use crate::dtype::round_f32;
 use kestrel_backend_abi::{KESTREL_ERR_INVALID_ARG, KestrelStatus};
 
 use crate::util::try_vec_f32;
-
-pub(crate) fn sigmoid_f32(value: f32) -> f32 {
-    let value = value as f64;
-    (1.0 / (1.0 + (-value).exp())) as f32
-}
-
-pub(crate) fn silu_f32(value: f32) -> f32 {
-    let value = value as f64;
-    (value / (1.0 + (-value).exp())) as f32
-}
-
-pub(crate) fn softplus_f32(value: f32) -> f32 {
-    let value = value as f64;
-    (value.max(0.0) + (-value.abs()).exp().ln_1p()) as f32
-}
 
 pub(crate) fn row_slice(values: &[f32], start: usize, len: usize) -> Result<&[f32], KestrelStatus> {
     let end = start.checked_add(len).ok_or(KESTREL_ERR_INVALID_ARG)?;
@@ -29,17 +16,6 @@ pub(crate) fn row_slice_mut(
 ) -> Result<&mut [f32], KestrelStatus> {
     let end = start.checked_add(len).ok_or(KESTREL_ERR_INVALID_ARG)?;
     values.get_mut(start..end).ok_or(KESTREL_ERR_INVALID_ARG)
-}
-
-pub(crate) fn dot_f64(a: &[f32], b: &[f32]) -> Result<f64, KestrelStatus> {
-    if a.len() != b.len() {
-        return Err(KESTREL_ERR_INVALID_ARG);
-    }
-    let mut sum = 0.0f64;
-    for (&left, &right) in a.iter().zip(b.iter()) {
-        sum += (left as f64) * (right as f64);
-    }
-    Ok(sum)
 }
 
 /// Grouped RMSNorm: groups per row, each group has group_size elements; gamma is
@@ -86,7 +62,7 @@ pub(crate) fn grouped_rms_norm(
             for ((out_value, &input_value), &gamma_value) in
                 dst.iter_mut().zip(src.iter()).zip(gamma_part.iter())
             {
-                *out_value = ((input_value as f64) * inv_scale * (gamma_value as f64)) as f32;
+                *out_value = round_f32((input_value as f64) * inv_scale * (gamma_value as f64));
             }
         }
     }
@@ -120,7 +96,7 @@ pub(crate) fn causal_conv_step(
     }
     let current_weight = *weight_row.get(kernel - 1).ok_or(KESTREL_ERR_INVALID_ARG)?;
     sum += (current_weight as f64) * (current as f64);
-    let result = sum as f32;
+    let result = round_f32(sum);
     if !history.is_empty() {
         history.copy_within(1.., 0);
         if let Some(last) = history.last_mut() {

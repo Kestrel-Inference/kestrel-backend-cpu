@@ -12,8 +12,12 @@ const SPLITMIX_MUL_A: u64 = 0xBF58_476D_1CE4_E5B9;
 const SPLITMIX_MUL_B: u64 = 0x94D0_49BB_1331_11EB;
 const TWO_POW_53: f64 = 9_007_199_254_740_992.0;
 
-fn argmax_row(row: &[f32]) -> (u32, f32) {
-    let mut best_index = 0u32;
+fn token_id(index: usize) -> Result<u32, KestrelStatus> {
+    u32::try_from(index).map_err(|_| KESTREL_ERR_INVALID_ARG)
+}
+
+fn argmax_row(row: &[f32]) -> (usize, f32) {
+    let mut best_index = 0;
     let mut best_value = f32::NEG_INFINITY;
     let mut found = false;
     for (index, &value) in row.iter().enumerate() {
@@ -22,7 +26,7 @@ fn argmax_row(row: &[f32]) -> (u32, f32) {
         }
         if !found || value > best_value {
             best_value = value;
-            best_index = index as u32;
+            best_index = index;
             found = true;
         }
     }
@@ -49,7 +53,7 @@ fn sample_row(
     seed: u64,
 ) -> Result<u32, KestrelStatus> {
     if temperature == 0.0 {
-        return Ok(argmax_row(logits).0);
+        return token_id(argmax_row(logits).0);
     }
     let vocab = logits.len();
     let temperature_f64 = temperature as f64;
@@ -115,9 +119,18 @@ fn sample_row(
         (top_k as usize).min(indices.len())
     };
     indices.truncate(limit);
+    draw_nucleus(&mut indices, &probabilities, top_p, seed)
+}
+
+fn draw_nucleus(
+    indices: &mut [usize],
+    probabilities: &[f64],
+    top_p: f32,
+    seed: u64,
+) -> Result<u32, KestrelStatus> {
     let kept_sum: f64 = indices.iter().map(|&index| probabilities[index]).sum();
     if !kept_sum.is_finite() || kept_sum <= 0.0 {
-        return Ok(indices[0] as u32);
+        return token_id(indices[0]);
     }
     let mut keep_count = indices.len();
     let mut cumulative = 0.0f64;
@@ -141,19 +154,19 @@ fn sample_row(
             keep_count = indices.len();
         }
     } else {
-        for &index in &indices {
+        for &index in indices.iter() {
             cumulative += probabilities[index] / kept_sum;
         }
     }
     if !cumulative.is_finite() || cumulative <= 0.0 {
-        return Ok(indices[0] as u32);
+        return token_id(indices[0]);
     }
     let total_kept: f64 = indices[..keep_count]
         .iter()
         .map(|&index| probabilities[index])
         .sum();
     if !total_kept.is_finite() || total_kept <= 0.0 {
-        return Ok(indices[0] as u32);
+        return token_id(indices[0]);
     }
     let kept = &mut indices[..keep_count];
     kept.sort_unstable();
@@ -169,7 +182,7 @@ fn sample_row(
             break;
         }
     }
-    Ok(chosen as u32)
+    token_id(chosen)
 }
 
 pub(crate) unsafe fn argmax_impl(
@@ -236,7 +249,7 @@ pub(crate) unsafe fn argmax_impl(
             .get(start..end)
             .ok_or(KESTREL_ERR_INVALID_ARG)?;
         let (index, value) = argmax_row(row_values);
-        *indices.get_mut(row).ok_or(KESTREL_ERR_INVALID_ARG)? = index;
+        *indices.get_mut(row).ok_or(KESTREL_ERR_INVALID_ARG)? = token_id(index)?;
         if let Some(ref mut value_list) = values {
             *value_list.get_mut(row).ok_or(KESTREL_ERR_INVALID_ARG)? = value;
         }

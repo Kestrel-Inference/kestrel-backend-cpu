@@ -8,8 +8,9 @@ use kestrel_backend_abi::{
 
 use crate::dtype::require_float_dtype;
 use crate::handles::validate_context_stream_owned;
-use crate::util::guard;
+use crate::util::{guard, to_usize};
 use crate::view::ViewRef;
+use crate::view::expect_view_shape as expect_shape;
 
 mod attention;
 mod basic;
@@ -50,19 +51,6 @@ pub(super) fn require_owned(
     }
 }
 
-pub(super) fn expect_shape(view: &ViewRef, expected: &[u64]) -> Result<(), KestrelStatus> {
-    if view.rank() != expected.len()
-        || view
-            .shape()
-            .iter()
-            .zip(expected.iter())
-            .any(|(actual, wanted)| actual != wanted)
-    {
-        return Err(kestrel_backend_abi::KESTREL_ERR_INVALID_ARG);
-    }
-    Ok(())
-}
-
 pub(super) fn require_float_compute_views(views: &[&ViewRef]) -> Result<u32, KestrelStatus> {
     let first = views
         .first()
@@ -76,10 +64,6 @@ pub(super) fn require_float_compute_views(views: &[&ViewRef]) -> Result<u32, Kes
         }
     }
     Ok(dtype)
-}
-
-pub(super) fn to_usize(value: u64) -> Result<usize, KestrelStatus> {
-    usize::try_from(value).map_err(|_| kestrel_backend_abi::KESTREL_ERR_INVALID_ARG)
 }
 
 pub(super) fn exact_view_alias(a: &KestrelTensorView, b: &KestrelTensorView) -> bool {

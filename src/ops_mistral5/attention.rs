@@ -1,3 +1,6 @@
+use crate::dtype::round_f32;
+use crate::dtype::{e4m3_decode, e4m3_encode};
+use crate::matrix::dot_f64;
 use kestrel_backend_abi::*;
 use kestrel_model_mistral5_ext::*;
 
@@ -5,9 +8,7 @@ use crate::dtype::{require_dtype, require_float_dtype};
 use crate::util::try_vec_f32;
 use crate::view::{parse_required_view, parse_view};
 
-use super::math::{
-    dot_f64, e4m3_decode, e4m3_encode, parse_positions, parse_sequences, upward_pow2_scale,
-};
+use super::math::{TokenLocations, token_locations, upward_pow2_scale};
 use super::{
     check_args_header, expect_view_shape, round_cache_value, to_usize, validate_context_stream,
 };
@@ -40,36 +41,13 @@ pub(crate) unsafe fn dsa_attention_impl(
     let selected = unsafe { parse_view(&args_ref.selected_indices)? };
     let out = unsafe { parse_required_view(&args_ref.out)? };
 
-    require_float_dtype(&q_view)?;
-    require_float_dtype(&k_view)?;
-    require_float_dtype(&v_view)?;
-    require_float_dtype(&k_cache)?;
-    require_float_dtype(&v_cache)?;
-    require_float_dtype(&out)?;
-    let dtype = q_view.dtype();
-    for view in [&k_view, &v_view, &k_cache, &v_cache, &out] {
-        if view.dtype() != dtype {
-            return Err(KESTREL_ERR_INVALID_ARG);
-        }
-    }
-    if let Some(selected_view) = selected.as_ref() {
-        require_dtype(selected_view, KESTREL_DTYPE_INT32)?;
-    }
-    require_dtype(&positions, KESTREL_DTYPE_UINT32)?;
-    require_dtype(&seq_slots, KESTREL_DTYPE_UINT32)?;
-    require_dtype(&query_lens, KESTREL_DTYPE_UINT32)?;
-    if args_ref.num_q_heads == 0
-        || args_ref.num_kv_heads != 1
-        || args_ref.head_dim == 0
-        || !args_ref.softmax_scale.is_finite()
-        || !args_ref.kv_cache_scale_floor.is_finite()
-        || args_ref.kv_cache_scale_floor < 0.0
-    {
-        return Err(KESTREL_ERR_INVALID_ARG);
-    }
-    if fp8_kv && !args_ref.head_dim.is_multiple_of(128) {
-        return Err(KESTREL_ERR_INVALID_ARG);
-    }
+    let dtype = validate_inputs(
+        args_ref,
+        [&q_view, &k_view, &v_view, &k_cache, &v_cache, &out],
+        selected.as_ref(),
+        [&positions, &seq_slots, &query_lens],
+        fp8_kv,
+    )?;
     let q_heads_u = u64::from(args_ref.num_q_heads);
     let head_dim_u = u64::from(args_ref.head_dim);
     if q_view.rank() != 3 || k_view.rank() != 3 || v_view.rank() != 3 || out.rank() != 3 {
@@ -126,24 +104,123 @@ pub(crate) unsafe fn dsa_attention_impl(
     let max_context = to_usize(max_context_u)?;
     let head_dim = to_usize(head_dim_u)?;
     let q_heads = to_usize(q_heads_u)?;
-    let sequences = parse_sequences(&seq_slots, &query_lens, tokens, slots)?;
-    let token_positions = parse_positions(&positions, tokens, max_context)?;
-    let mut token_slots = vec![0usize; tokens];
-    for &(slot, start, len) in &sequences {
-        let slot_usize = super::to_usize(u64::from(slot))?;
-        let mut previous: Option<usize> = None;
-        for token in start..start + len {
-            let position = token_positions[token];
-            if previous.is_some_and(|prev| position <= prev) {
-                return Err(KESTREL_ERR_INVALID_ARG);
-            }
-            previous = Some(position);
-            token_slots[token] = slot_usize;
-        }
-    }
+    let locations = token_locations(
+        &seq_slots,
+        &query_lens,
+        &positions,
+        tokens,
+        slots,
+        max_context,
+    )?;
     if tokens == 0 {
         return Ok(());
     }
+    let inputs = AttentionInputs {
+        q_view,
+        k_view,
+        v_view,
+        k_cache,
+        v_cache,
+        out,
+        selected,
+        tokens,
+        slots,
+        max_context,
+        head_dim,
+        q_heads,
+        topk,
+        fp8_kv,
+        dtype,
+        locations,
+    };
+    compute_attention(args_ref, inputs)
+}
+
+fn validate_inputs(
+    args_ref: &KestrelMistral5DsaAttentionArgs,
+    [q_view, k_view, v_view, k_cache, v_cache, out]: [&crate::view::ViewRef; 6],
+    selected: Option<&crate::view::ViewRef>,
+    [positions, seq_slots, query_lens]: [&crate::view::ViewRef; 3],
+    fp8_kv: bool,
+) -> Result<u32, KestrelStatus> {
+    require_float_dtype(q_view)?;
+    require_float_dtype(k_view)?;
+    require_float_dtype(v_view)?;
+    require_float_dtype(k_cache)?;
+    require_float_dtype(v_cache)?;
+    require_float_dtype(out)?;
+    let dtype = q_view.dtype();
+    for view in [k_view, v_view, k_cache, v_cache, out] {
+        if view.dtype() != dtype {
+            return Err(KESTREL_ERR_INVALID_ARG);
+        }
+    }
+    if let Some(selected_view) = selected {
+        require_dtype(selected_view, KESTREL_DTYPE_INT32)?;
+    }
+    require_dtype(positions, KESTREL_DTYPE_UINT32)?;
+    require_dtype(seq_slots, KESTREL_DTYPE_UINT32)?;
+    require_dtype(query_lens, KESTREL_DTYPE_UINT32)?;
+    if args_ref.num_q_heads == 0
+        || args_ref.num_kv_heads != 1
+        || args_ref.head_dim == 0
+        || !args_ref.softmax_scale.is_finite()
+        || !args_ref.kv_cache_scale_floor.is_finite()
+        || args_ref.kv_cache_scale_floor < 0.0
+    {
+        return Err(KESTREL_ERR_INVALID_ARG);
+    }
+    if fp8_kv && !args_ref.head_dim.is_multiple_of(128) {
+        return Err(KESTREL_ERR_INVALID_ARG);
+    }
+    Ok(dtype)
+}
+
+struct AttentionInputs {
+    q_view: crate::view::ViewRef,
+    k_view: crate::view::ViewRef,
+    v_view: crate::view::ViewRef,
+    k_cache: crate::view::ViewRef,
+    v_cache: crate::view::ViewRef,
+    out: crate::view::ViewRef,
+    selected: Option<crate::view::ViewRef>,
+    tokens: usize,
+    slots: usize,
+    max_context: usize,
+    head_dim: usize,
+    q_heads: usize,
+    topk: usize,
+    fp8_kv: bool,
+    dtype: u32,
+    locations: TokenLocations,
+}
+
+fn compute_attention(
+    args_ref: &KestrelMistral5DsaAttentionArgs,
+    inputs: AttentionInputs,
+) -> Result<(), KestrelStatus> {
+    let AttentionInputs {
+        q_view,
+        k_view,
+        v_view,
+        k_cache,
+        v_cache,
+        out,
+        selected,
+        tokens,
+        slots,
+        max_context,
+        head_dim,
+        q_heads,
+        topk,
+        fp8_kv,
+        dtype,
+        locations,
+    } = inputs;
+    let TokenLocations {
+        positions: token_positions,
+        slots: token_slots,
+    } = locations;
     let q_values = q_view.read_f32()?;
     let k_values = k_view.read_f32()?;
     let v_values = v_view.read_f32()?;
@@ -199,27 +276,91 @@ pub(crate) unsafe fn dsa_attention_impl(
             }
         }
 
-        candidates.clear();
-        if let Some(selected_values) = &selected_values {
-            let selected_base = token.checked_mul(topk).ok_or(KESTREL_ERR_INVALID_ARG)?;
-            for offset in 0..topk {
-                let index = selected_values[selected_base + offset];
-                if index >= 0 {
-                    let index_usize = index as usize;
-                    if index_usize <= position && index_usize < max_context {
-                        candidates.push(index_usize);
-                    }
+        select_candidates(
+            &mut candidates,
+            selected_values.as_deref(),
+            token,
+            topk,
+            position,
+        )?;
+        let rows = CachedRows {
+            slot,
+            max_context,
+            head_dim,
+            k_cache_values: &k_cache_values,
+            v_cache_values: &v_cache_values,
+            scale: args_ref.softmax_scale,
+        };
+        rows.attend(
+            &q_values,
+            &mut out_values,
+            &candidates,
+            &mut scores,
+            token * q_heads..(token + 1) * q_heads,
+        )?;
+    }
+    out.write_f32(&out_values)?;
+    k_cache.write_f32(&k_cache_values)?;
+    v_cache.write_f32(&v_cache_values)
+}
+
+fn select_candidates(
+    candidates: &mut Vec<usize>,
+    selected_values: Option<&[i32]>,
+    token: usize,
+    topk: usize,
+    position: usize,
+) -> Result<(), KestrelStatus> {
+    candidates.clear();
+    if let Some(selected_values) = selected_values {
+        let selected_base = token.checked_mul(topk).ok_or(KESTREL_ERR_INVALID_ARG)?;
+        for offset in 0..topk {
+            let index = selected_values[selected_base + offset];
+            if index >= 0 {
+                let index_usize = index as usize;
+                if index_usize <= position {
+                    candidates.push(index_usize);
                 }
             }
-        } else {
-            for j in 0..=position {
-                candidates.push(j);
-            }
         }
-        for head in 0..q_heads {
-            let q_base = (token * q_heads + head) * head_dim;
+    } else {
+        for j in 0..=position {
+            candidates.push(j);
+        }
+    }
+    Ok(())
+}
+
+struct CachedRows<'a> {
+    slot: usize,
+    max_context: usize,
+    head_dim: usize,
+    k_cache_values: &'a [f32],
+    v_cache_values: &'a [f32],
+    scale: f32,
+}
+
+impl CachedRows<'_> {
+    fn attend(
+        &self,
+        q_values: &[f32],
+        out_values: &mut [f32],
+        candidates: &[usize],
+        scores: &mut Vec<f32>,
+        heads: std::ops::Range<usize>,
+    ) -> Result<(), KestrelStatus> {
+        let Self {
+            slot,
+            max_context,
+            head_dim,
+            k_cache_values,
+            v_cache_values,
+            scale,
+        } = *self;
+        for index in heads {
+            let q_base = index * head_dim;
             let q_row = &q_values[q_base..q_base + head_dim];
-            let out_base = (token * q_heads + head) * head_dim;
+            let out_base = index * head_dim;
             if candidates.is_empty() {
                 for d in 0..head_dim {
                     out_values[out_base + d] = 0.0;
@@ -228,10 +369,10 @@ pub(crate) unsafe fn dsa_attention_impl(
             }
             scores.clear();
             let mut max_score = f32::NEG_INFINITY;
-            for &candidate in &candidates {
+            for &candidate in candidates {
                 let row_base = (slot * max_context + candidate) * head_dim;
                 let k_row = &k_cache_values[row_base..row_base + head_dim];
-                let score = (dot_f64(q_row, k_row)? as f32) * args_ref.softmax_scale;
+                let score = round_f32(dot_f64(q_row, k_row)?) * scale;
                 scores.push(score);
                 if score > max_score {
                     max_score = score;
@@ -241,7 +382,7 @@ pub(crate) unsafe fn dsa_attention_impl(
             let mut sum = 0.0f64;
             for (index, &score) in scores.iter().enumerate() {
                 let weight = (f64::from(score) - f64::from(max_score)).exp();
-                weights[index] = weight as f32;
+                weights[index] = round_f32(weight);
                 sum += weight;
             }
             if sum == 0.0 {
@@ -256,15 +397,13 @@ pub(crate) unsafe fn dsa_attention_impl(
                 let row_base = (slot * max_context + candidate) * head_dim;
                 let v_row = &v_cache_values[row_base..row_base + head_dim];
                 for d in 0..head_dim {
-                    acc[d] = (f64::from(acc[d]) + probability * f64::from(v_row[d])) as f32;
+                    acc[d] = round_f32(f64::from(acc[d]) + probability * f64::from(v_row[d]));
                 }
             }
             out_values[out_base..out_base + head_dim].copy_from_slice(&acc);
         }
+        Ok(())
     }
-    out.write_f32(&out_values)?;
-    k_cache.write_f32(&k_cache_values)?;
-    v_cache.write_f32(&v_cache_values)
 }
 
 fn quantize_fp8_row(

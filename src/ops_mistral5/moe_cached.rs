@@ -1,3 +1,4 @@
+use super::latent::LatentStep;
 use kestrel_backend_abi::*;
 use kestrel_model_mistral5_ext::*;
 
@@ -6,9 +7,8 @@ use crate::ops_qwen4::{RefExpertPool, pool_ref};
 use crate::util::try_vec_f32;
 use crate::view::{ViewRef, parse_required_view};
 
-use super::math::clamped_relu2_f32;
 use super::{
-    M5WeightRef, expect_view_shape, expect_weight_shape, to_usize, validate_context_stream,
+    WeightRef, expect_view_shape, expect_weight_shape, to_usize, validate_context_stream,
     weight_ref,
 };
 
@@ -172,10 +172,10 @@ fn validate_geometry(
 }
 
 struct CachedWeights<'a> {
-    routed_down: M5WeightRef<'a>,
-    routed_up: M5WeightRef<'a>,
-    shared_w1: M5WeightRef<'a>,
-    shared_w2: M5WeightRef<'a>,
+    routed_down: WeightRef<'a>,
+    routed_up: WeightRef<'a>,
+    shared_w1: WeightRef<'a>,
+    shared_w2: WeightRef<'a>,
 }
 
 unsafe fn load_weights<'a>(
@@ -271,10 +271,13 @@ pub(crate) unsafe fn latent_moe_cached_impl(
         .checked_mul(shape.hidden)
         .ok_or(KESTREL_ERR_OUT_OF_MEMORY)?;
     let mut out_values = try_vec_f32(out_len)?;
-    let mut latent = try_vec_f32(shape.latent)?;
-    let mut acc = try_vec_f32(shape.latent)?;
-    let mut mid = try_vec_f32(shape.expert_hidden.max(shape.shared_hidden))?;
-
+    let mut step = LatentStep::new(
+        &norm_values,
+        shape.expert_hidden,
+        shape.shared_hidden,
+        args_ref.clamp_scale,
+        args_ref.eps,
+    )?;
     for token in 0..shape.tokens {
         let hidden_base = token
             .checked_mul(shape.hidden)
@@ -285,11 +288,7 @@ pub(crate) unsafe fn latent_moe_cached_impl(
         let ffn_row = ffn_values
             .get(hidden_base..hidden_base + shape.hidden)
             .ok_or(KESTREL_ERR_INTERNAL)?;
-        let latent_input = weights.routed_down.matmul_rows(shortcut_row, 1)?;
-        latent.copy_from_slice(&latent_input);
-        for value in acc.iter_mut() {
-            *value = 0.0;
-        }
+        step.begin(&weights.routed_down, shortcut_row)?;
         let rank_base = token
             .checked_mul(shape.top_k)
             .ok_or(KESTREL_ERR_INVALID_ARG)?;
@@ -318,41 +317,15 @@ pub(crate) unsafe fn latent_moe_cached_impl(
             let weight = *selected_weight_values
                 .get(index)
                 .ok_or(KESTREL_ERR_INVALID_ARG)?;
-            for (intermediate_index, mid_value) in
-                mid.iter_mut().take(shape.expert_hidden).enumerate()
-            {
-                let h = slot.gate_up.dot_row_f64(intermediate_index, &latent)? as f32;
-                *mid_value = clamped_relu2_f32(h, args_ref.clamp_scale);
-            }
-            let mid_slice = &mid[..shape.expert_hidden];
-            for (latent_index, acc_value) in acc.iter_mut().take(shape.latent).enumerate() {
-                let expert_out = slot.down.dot_row_f64(latent_index, mid_slice)? as f32;
-                *acc_value =
-                    (f64::from(*acc_value) + f64::from(weight) * f64::from(expert_out)) as f32;
-            }
+            step.accumulate(&slot.gate_up, &slot.down, weight)?;
         }
-        let mut sum_squares = 0.0f64;
-        for &value in &acc {
-            sum_squares += f64::from(value) * f64::from(value);
-        }
-        let rstd = 1.0 / (sum_squares / shape.latent as f64 + f64::from(args_ref.eps)).sqrt();
-        let mut normed = try_vec_f32(shape.latent)?;
-        for latent_index in 0..shape.latent {
-            normed[latent_index] = ((f64::from(acc[latent_index]) * rstd)
-                * f64::from(norm_values[latent_index])) as f32;
-        }
-        let routed_out = weights.routed_up.matmul_rows(&normed, 1)?;
-        let shared_mid_raw = weights.shared_w1.matmul_rows(ffn_row, 1)?;
-        for value_index in 0..shape.shared_hidden {
-            mid[value_index] = clamped_relu2_f32(shared_mid_raw[value_index], args_ref.clamp_scale);
-        }
-        let shared_out = weights
-            .shared_w2
-            .matmul_rows(&mid[..shape.shared_hidden], 1)?;
-        for d in 0..shape.hidden {
-            out_values[hidden_base + d] =
-                (f64::from(routed_out[d]) + f64::from(shared_out[d])) as f32;
-        }
+        step.finish(
+            &weights.routed_up,
+            &weights.shared_w1,
+            &weights.shared_w2,
+            ffn_row,
+            &mut out_values[hidden_base..hidden_base + shape.hidden],
+        )?;
     }
     views.out.write_f32(&out_values)
 }

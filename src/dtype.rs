@@ -7,10 +7,10 @@ use kestrel_backend_abi::{
 use crate::view::ViewRef;
 
 const F16_SIGN_MASK: u32 = 0x8000;
-const F16_EXP_MASK: u32 = 0x7C00;
+const F16_EXP_MASK: u16 = 0x7C00;
 const F16_MANT_MASK: u32 = 0x03FF;
-const F16_IMPLICIT_BIT: u32 = 0x0400;
-const F16_QUIET_BIT: u32 = 0x0200;
+const F16_IMPLICIT_BIT: u16 = 0x0400;
+const F16_QUIET_BIT: u16 = 0x0200;
 const F32_IMPLICIT_BIT: u32 = 0x0080_0000;
 const F32_MANT_MASK: u32 = 0x007F_FFFF;
 const F32_EXP_INF: u32 = 0xFF;
@@ -30,7 +30,7 @@ pub(crate) fn f16_bits_to_f32(bits: u16) -> f32 {
         }
         let mut normalized = mant;
         let mut unbiased = -14i32;
-        while normalized & F16_IMPLICIT_BIT == 0 {
+        while normalized & u32::from(F16_IMPLICIT_BIT) == 0 {
             normalized <<= 1;
             unbiased -= 1;
         }
@@ -45,43 +45,46 @@ pub(crate) fn f16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits(sign | (f32_exp << 23) | (mant << F32_TO_F16_SHIFT))
 }
 
-fn round_shift(value: u32, shift: u32) -> (u32, bool) {
+fn round_shift(value: u32, shift: u32) -> (u16, bool) {
     let remainder_mask = (1u32 << shift) - 1;
     let truncated = value >> shift;
     let remainder = value & remainder_mask;
     let half = 1u32 << (shift - 1);
     let round_up = remainder > half || (remainder == half && (truncated & 1) == 1);
     let rounded = if round_up { truncated + 1 } else { truncated };
-    (rounded & F16_MANT_MASK, rounded >= F16_IMPLICIT_BIT)
+    (
+        (rounded & F16_MANT_MASK) as u16,
+        rounded >= u32::from(F16_IMPLICIT_BIT),
+    )
 }
 
 pub(crate) fn f32_to_f16_bits(value: f32) -> u16 {
     let bits = value.to_bits();
     let sign = ((bits >> 16) & F16_SIGN_MASK) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32;
+    let exp = ((bits >> 23) & 0xFF) as u16;
     let mant = bits & F32_MANT_MASK;
-    if exp == F32_EXP_INF as i32 {
+    if u32::from(exp) == F32_EXP_INF {
         if mant == 0 {
-            return sign | F16_EXP_MASK as u16;
+            return sign | F16_EXP_MASK;
         }
-        let payload = ((mant >> F32_TO_F16_SHIFT) as u16) | F16_QUIET_BIT as u16;
-        return sign | F16_EXP_MASK as u16 | payload;
+        let payload = ((mant >> F32_TO_F16_SHIFT) as u16) | F16_QUIET_BIT;
+        return sign | F16_EXP_MASK | payload;
     }
-    let unbiased = exp - 127;
+    let unbiased = i32::from(exp) - 127;
     if unbiased > 15 {
-        return sign | F16_EXP_MASK as u16;
+        return sign | F16_EXP_MASK;
     }
     if unbiased >= -14 {
-        let half_exp = (unbiased + 15) as u16;
+        let half_exp = exp - (127 - 15);
         let (mantissa, carry) = round_shift(mant, F32_TO_F16_SHIFT);
         if carry {
             let next_exp = half_exp + 1;
             if next_exp >= 31 {
-                return sign | F16_EXP_MASK as u16;
+                return sign | F16_EXP_MASK;
             }
             return sign | (next_exp << 10);
         }
-        return sign | (half_exp << 10) | mantissa as u16;
+        return sign | (half_exp << 10) | mantissa;
     }
     if unbiased < F32_TO_F16_SUBNORMAL_LIMIT {
         return sign;
@@ -90,9 +93,9 @@ pub(crate) fn f32_to_f16_bits(value: f32) -> u16 {
     let shift = (-unbiased - 1) as u32;
     let (mantissa, carry) = round_shift(full_mant, shift);
     if carry {
-        return sign | F16_IMPLICIT_BIT as u16;
+        return sign | F16_IMPLICIT_BIT;
     }
-    sign | mantissa as u16
+    sign | mantissa
 }
 
 pub(crate) fn bf16_bits_to_f32(bits: u16) -> f32 {
@@ -144,4 +147,73 @@ pub(crate) fn dtype_size(dtype: u32) -> Option<u64> {
         KESTREL_DTYPE_UINT8 => Some(1),
         _ => None,
     }
+}
+
+/// CPU reference kernels accumulate in binary64. Round only at the FP32
+/// tensor boundary, before any optional storage conversion to FP16 or BF16.
+/// IEEE overflow, signed zero and NaN are observable kernel results.
+#[inline]
+pub(crate) fn round_f32(value: f64) -> f32 {
+    value as f32
+}
+
+pub(crate) fn round_to_dtype(value: f32, dtype: u32) -> f32 {
+    match dtype {
+        KESTREL_DTYPE_F32 => value,
+        KESTREL_DTYPE_F16 => f16_bits_to_f32(f32_to_f16_bits(value)),
+        KESTREL_DTYPE_BF16 => bf16_bits_to_f32(f32_to_bf16_bits(value)),
+        _ => value,
+    }
+}
+
+pub(crate) fn e4m3_decode(byte: u8) -> f32 {
+    let sign = if byte & 0x80 != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = (byte >> 3) & 0x0F;
+    let frac = byte & 0x07;
+    if exp == 0 {
+        return sign * (frac as f32) / 512.0;
+    }
+    if exp == 15 && frac == 7 {
+        return f32::NAN;
+    }
+    let mantissa = 1.0 + (frac as f32) / 8.0;
+    let scale = 2.0f32.powi(i32::from(exp) - 7);
+    sign * mantissa * scale
+}
+
+pub(crate) fn e4m3_encode(value: f32) -> u8 {
+    if value.is_nan() {
+        return 0x7F;
+    }
+    let sign = if value.is_sign_negative() { 0x80 } else { 0 };
+    let magnitude = value.abs().min(448.0);
+    if magnitude == 0.0 {
+        return sign;
+    }
+    let mut low = 0u8;
+    let mut high = 0x7Eu8;
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if e4m3_decode(mid) <= magnitude {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    let lower = low;
+    let upper = (low + 1).min(0x7E);
+    let chosen = if upper == lower {
+        lower
+    } else {
+        let low_value = e4m3_decode(lower);
+        let upper_value = e4m3_decode(upper);
+        let low_diff = magnitude - low_value;
+        let upper_diff = upper_value - magnitude;
+        if upper_diff < low_diff || (upper & 1 == 0 && upper_diff <= low_diff) {
+            upper
+        } else {
+            lower
+        }
+    };
+    sign | chosen
 }

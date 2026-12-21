@@ -1,3 +1,4 @@
+use crate::dtype::round_f32;
 use kestrel_backend_abi::*;
 use kestrel_model_dflash2_ext::KestrelDflash2ConvArgs;
 
@@ -5,7 +6,8 @@ use crate::dtype::require_float_dtype;
 use crate::util::{guard, try_vec_f32};
 use crate::view::{ViewRef, parse_required_view};
 
-use crate::ops_qwen4::{to_usize, validate_context_stream};
+use crate::handles::validate_context_stream_owned as validate_context_stream;
+use crate::util::to_usize;
 
 struct ConvDims {
     tokens: usize,
@@ -166,7 +168,7 @@ pub(crate) unsafe fn dflash2_conv_impl(
                     let input_value = input[(token - tap) * hidden + channel] as f64;
                     sum += (base_coeff + delta_coeff) * input_value;
                 }
-                out[input_base + channel] = sum as f32;
+                out[input_base + channel] = round_f32(sum);
             }
         }
     }

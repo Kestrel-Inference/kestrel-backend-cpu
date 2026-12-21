@@ -15,7 +15,7 @@ struct RouteArgs<'a> {
     selected_idx: crate::view::ViewRef,
     selected_weight: crate::view::ViewRef,
     router_bias: Option<crate::view::ViewRef>,
-    gate: super::M5WeightRef<'a>,
+    gate: super::WeightRef<'a>,
 }
 
 fn parse_optional_bias(

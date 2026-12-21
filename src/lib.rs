@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Pure-Rust CPU reference backend plugin implementing Kestrel ABI v1.0.
 
+mod activation;
 mod api;
 mod copy;
 mod dtype;
 mod handles;
+mod matrix;
 mod native;
 mod nvfp4;
 mod ops_attention;

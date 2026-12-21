@@ -2,7 +2,9 @@ use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
-use kestrel_backend_abi::{KESTREL_ERR_INTERNAL, KESTREL_ERR_OUT_OF_MEMORY, KestrelStatus};
+use kestrel_backend_abi::{
+    KESTREL_ERR_INTERNAL, KESTREL_ERR_INVALID_ARG, KESTREL_ERR_OUT_OF_MEMORY, KestrelStatus,
+};
 
 pub(crate) fn guard<F: FnOnce() -> KestrelStatus>(body: F) -> KestrelStatus {
     match catch_unwind(AssertUnwindSafe(body)) {
@@ -78,4 +80,26 @@ pub(crate) unsafe fn read_host_slice<T: Copy>(
         values.push(value);
     }
     Ok(values)
+}
+
+pub(crate) fn to_usize(value: u64) -> Result<usize, KestrelStatus> {
+    usize::try_from(value).map_err(|_| KESTREL_ERR_INVALID_ARG)
+}
+
+pub(crate) fn check_args_header<T>(
+    args: *const T,
+    struct_size: u32,
+    flags: u32,
+    allowed_flags: u32,
+) -> Result<(), KestrelStatus> {
+    if args.is_null() {
+        return Err(KESTREL_ERR_INVALID_ARG);
+    }
+    if (struct_size as usize) < size_of::<T>() {
+        return Err(KESTREL_ERR_INVALID_ARG);
+    }
+    if flags & !allowed_flags != 0 {
+        return Err(KESTREL_ERR_INVALID_ARG);
+    }
+    Ok(())
 }

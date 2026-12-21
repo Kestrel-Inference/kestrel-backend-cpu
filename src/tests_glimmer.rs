@@ -1,8 +1,8 @@
 use kestrel_backend_abi::*;
 use kestrel_model_glimmer_ext::*;
 
+use crate::dtype::e4m3_encode;
 use crate::dtype::{bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits};
-use crate::ops_mistral5::math::e4m3_encode;
 use crate::test_util::TestEnv;
 
 fn row_bytes(head_dim: usize, quant_kind: u32) -> usize {
@@ -105,6 +105,25 @@ fn pattern(len: usize, seed: usize) -> Vec<f32> {
     (0..len)
         .map(|i| ((i * 37 + seed * 19) % 41) as f32 / 8.0 - 2.5)
         .collect()
+}
+
+#[test]
+fn logit_softcap_rejects_stream_from_another_context_before_writing() {
+    let mut env = TestEnv::new();
+    let foreign = TestEnv::new();
+    let call = env.glimmer_ops().logit_softcap.expect("softcap");
+    let input = env.upload_f32(&[2.0], KESTREL_DTYPE_F32);
+    let out = env.upload_f32(&[9.0], KESTREL_DTYPE_F32);
+    let mut args = KestrelGlimmerLogitSoftcapArgs::new();
+    args.input = env.view(input, KESTREL_DTYPE_F32, &[1, 1]);
+    args.out = env.view(out, KESTREL_DTYPE_F32, &[1, 1]);
+    args.cap = 20.0;
+    args.multiplier = 0.5;
+    assert_eq!(
+        unsafe { call(env.ctx, foreign.stream, &args) },
+        KESTREL_ERR_INVALID_ARG
+    );
+    assert_eq!(env.read_f32(out, 1, KESTREL_DTYPE_F32), [9.0]);
 }
 
 #[test]

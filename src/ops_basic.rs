@@ -1,3 +1,4 @@
+use crate::dtype::round_f32;
 use core::mem::size_of;
 
 use kestrel_backend_abi::*;
@@ -87,7 +88,7 @@ pub(crate) unsafe fn rms_norm_impl(
             .zip(input_row.iter())
             .zip(weight_values.iter())
         {
-            *out_value = ((input_value as f64) * inv_scale * (weight_value as f64)) as f32;
+            *out_value = round_f32((input_value as f64) * inv_scale * (weight_value as f64));
         }
     }
     out.write_f32(&out_values)
@@ -219,7 +220,7 @@ pub(crate) unsafe fn silu_and_mul_impl(
         for index in 0..width_usize {
             let gate_value = gate[index] as f64;
             let silu = gate_value / (1.0 + (-gate_value).exp());
-            out_row[index] = (silu * (up[index] as f64)) as f32;
+            out_row[index] = round_f32(silu * (up[index] as f64));
         }
     }
     out.write_f32(&out_values)

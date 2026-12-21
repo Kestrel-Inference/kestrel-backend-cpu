@@ -1,3 +1,5 @@
+use crate::dtype::round_f32;
+use crate::matrix::RowProjection;
 use core::cmp::Ordering;
 
 use kestrel_backend_abi::{KESTREL_ERR_INVALID_ARG, KESTREL_ERR_OUT_OF_MEMORY, KestrelStatus};
@@ -53,7 +55,7 @@ impl RouterWorkspace {
             return Err(KESTREL_ERR_INVALID_ARG);
         }
         for expert in 0..experts {
-            let logit = router.dot_row_f64(expert, input_row)? as f32;
+            let logit = router.dot_row(expert, input_row)?;
             *self.logits.get_mut(expert).ok_or(KESTREL_ERR_INVALID_ARG)? = logit;
         }
         let max_logit = self.logits.iter().fold(f64::NEG_INFINITY, |acc, &value| {
@@ -71,7 +73,7 @@ impl RouterWorkspace {
             *self
                 .probabilities
                 .get_mut(index)
-                .ok_or(KESTREL_ERR_INVALID_ARG)? = probability as f32;
+                .ok_or(KESTREL_ERR_INVALID_ARG)? = round_f32(probability);
         }
         self.order.clear();
         for index in 0..experts {
@@ -105,7 +107,7 @@ impl RouterWorkspace {
                 .map(|&(_, probability)| probability as f64)
                 .sum();
             for (_, probability) in &mut self.selected {
-                *probability = ((*probability as f64) / sum) as f32;
+                *probability = round_f32((*probability as f64) / sum);
             }
         }
         Ok(&self.selected)

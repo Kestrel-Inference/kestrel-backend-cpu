@@ -1,3 +1,4 @@
+use crate::dtype::round_f32;
 use core::mem::size_of;
 
 use kestrel_backend_abi::*;
@@ -85,14 +86,15 @@ pub(crate) unsafe fn wide_read_impl(
                 let value = *stream_values.get(index).ok_or(KESTREL_ERR_INVALID_ARG)?;
                 acc += f64::from(factor) * f64::from(value);
             }
-            let value = acc as f32;
+            let value = round_f32(acc);
             *mix_value = value;
             sum_squares += f64::from(value) * f64::from(value);
         }
         let rstd = 1.0 / (sum_squares / hidden as f64 + f64::from(args_ref.eps)).sqrt();
         for (d, (&mix_value, &norm_value)) in mix.iter().zip(norm_values.iter()).enumerate() {
             let out_index = row_base.checked_add(d).ok_or(KESTREL_ERR_INVALID_ARG)?;
-            out_values[out_index] = ((f64::from(mix_value) * rstd) * f64::from(norm_value)) as f32;
+            out_values[out_index] =
+                round_f32((f64::from(mix_value) * rstd) * f64::from(norm_value));
         }
     }
     out.write_f32(&out_values)
@@ -182,7 +184,7 @@ pub(crate) unsafe fn wide_write_impl(
         if let Some(extra_values) = &extra_values {
             value += f64::from(extra_values[index]);
         }
-        total_update[index] = value as f32;
+        total_update[index] = round_f32(value);
     }
     let mut out_values = try_vec_f32(
         tokens
@@ -207,9 +209,10 @@ pub(crate) unsafe fn wide_write_impl(
             for d in 0..hidden {
                 let stream_value = stream_values[stream_row + d];
                 let update_value = total_update[update_base + d];
-                out_values[out_row_base + d] = (f64::from(stream_value) * f64::from(retention)
-                    + f64::from(update_value) * f64::from(write))
-                    as f32;
+                out_values[out_row_base + d] = round_f32(
+                    f64::from(stream_value) * f64::from(retention)
+                        + f64::from(update_value) * f64::from(write),
+                );
             }
         }
     }

@@ -1,3 +1,4 @@
+use crate::dtype::round_f32;
 use core::mem::size_of;
 
 use kestrel_backend_abi::*;
@@ -49,23 +50,7 @@ pub(crate) unsafe fn gemm_impl(
     {
         return Err(KESTREL_ERR_INVALID_ARG);
     }
-    if a.rank() != 2 || c.rank() != 2 {
-        return Err(KESTREL_ERR_INVALID_ARG);
-    }
-    let m = a.shape()[0];
-    let k = a.shape()[1];
-    let n = weight.shape[0];
-    if weight.shape[1] != k {
-        return Err(KESTREL_ERR_INVALID_ARG);
-    }
-    if c.shape()[0] != m || c.shape()[1] != n {
-        return Err(KESTREL_ERR_INVALID_ARG);
-    }
-    if let Some(ref bias_view) = bias
-        && (bias_view.rank() != 1 || bias_view.shape()[0] != n)
-    {
-        return Err(KESTREL_ERR_INVALID_ARG);
-    }
+    let [m, n, k] = gemm_shape(&a, &c, bias.as_ref(), weight)?;
     if !args_ref.alpha.is_finite() || !args_ref.beta.is_finite() {
         return Err(KESTREL_ERR_INVALID_ARG);
     }
@@ -133,10 +118,36 @@ pub(crate) unsafe fn gemm_impl(
             }
             *out_values
                 .get_mut(out_index)
-                .ok_or(KESTREL_ERR_INVALID_ARG)? = value as f32;
+                .ok_or(KESTREL_ERR_INVALID_ARG)? = round_f32(value);
         }
     }
     c.write_f32(&out_values)
+}
+
+fn gemm_shape(
+    a: &crate::view::ViewRef,
+    c: &crate::view::ViewRef,
+    bias: Option<&crate::view::ViewRef>,
+    weight: &RefPreparedWeight,
+) -> Result<[u64; 3], KestrelStatus> {
+    if a.rank() != 2 || c.rank() != 2 {
+        return Err(KESTREL_ERR_INVALID_ARG);
+    }
+    let m = a.shape()[0];
+    let k = a.shape()[1];
+    let n = weight.shape[0];
+    if weight.shape[1] != k {
+        return Err(KESTREL_ERR_INVALID_ARG);
+    }
+    if c.shape()[0] != m || c.shape()[1] != n {
+        return Err(KESTREL_ERR_INVALID_ARG);
+    }
+    if let Some(bias_view) = bias
+        && (bias_view.rank() != 1 || bias_view.shape()[0] != n)
+    {
+        return Err(KESTREL_ERR_INVALID_ARG);
+    }
+    Ok([m, n, k])
 }
 
 pub(crate) unsafe extern "C" fn api_gemm(

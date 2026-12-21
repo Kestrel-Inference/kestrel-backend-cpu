@@ -1,27 +1,41 @@
+use crate::dtype::round_f32;
 use core::mem::size_of;
 
 use kestrel_backend_abi::*;
 use kestrel_model_qwen4_ext::{KESTREL_QSA_INDEXER_FLAG_INTERLEAVED, KestrelQsaIndexerArgs};
 
-use crate::dtype::{
-    bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits, require_dtype,
-    require_float_dtype,
-};
+use crate::dtype::{require_dtype, require_float_dtype, round_to_dtype};
 use crate::util::{guard, try_vec_f32};
 use crate::view::{ViewRef, parse_required_view};
 
 use super::{to_usize, validate_context_stream};
 
-const QSA_INDEXER_FLAG_MASK: u32 = KESTREL_QSA_INDEXER_FLAG_INTERLEAVED;
-
-fn round_to_dtype(value: f32, dtype: u32) -> f32 {
-    match dtype {
-        KESTREL_DTYPE_F32 => value,
-        KESTREL_DTYPE_F16 => f16_bits_to_f32(f32_to_f16_bits(value)),
-        KESTREL_DTYPE_BF16 => bf16_bits_to_f32(f32_to_bf16_bits(value)),
-        _ => value,
-    }
+struct SequenceMetadata<'a> {
+    seq_slots: &'a [u32],
+    seq_lens: &'a [u32],
+    query_lens: &'a [u32],
 }
+
+struct SequenceSpan {
+    slot: usize,
+    token_start: usize,
+    prior_total: usize,
+    query_len: usize,
+}
+
+struct IndexerInput<'a> {
+    positions: &'a [u32],
+    q_values: &'a [f32],
+    k_raw_values: &'a [f32],
+}
+
+struct IndexerCache<'a> {
+    pooled_state: &'a mut [f32],
+    tail_state: &'a mut [f32],
+    tail_pos: &'a mut [u32],
+}
+
+const QSA_INDEXER_FLAG_MASK: u32 = KESTREL_QSA_INDEXER_FLAG_INTERLEAVED;
 
 struct IndexerDims {
     tokens: usize,
@@ -179,20 +193,20 @@ fn validate_indexer_dims(
     Ok(dims)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Keep operation parameters in backend contract order"
-)]
 fn validate_indexer_metadata(
     dims: &IndexerDims,
     positions: &[u32],
-    seq_slots: &[u32],
-    seq_lens: &[u32],
-    query_lens: &[u32],
+    sequences: SequenceMetadata<'_>,
     max_positions: usize,
     tail_pos: &[u32],
     tail_len: usize,
 ) -> Result<(), KestrelStatus> {
+    let SequenceMetadata {
+        seq_slots,
+        seq_lens,
+        query_lens,
+    } = sequences;
+
     if positions.len() != dims.tokens
         || seq_slots.len() != dims.num_seqs
         || seq_lens.len() != dims.num_seqs
@@ -264,7 +278,7 @@ fn compute_pooled_key(
                 let value = *raw.get(index).ok_or(KESTREL_ERR_INVALID_ARG)? as f64;
                 sum += value;
             }
-            let rounded = round_to_dtype((sum / r as f64) as f32, dims.dtype);
+            let rounded = round_to_dtype(round_f32(sum / r as f64), dims.dtype);
             let value = rounded as f64;
             sum_squares += value * value;
             mean.push(rounded);
@@ -276,7 +290,7 @@ fn compute_pooled_key(
         for dim in 0..d {
             let gamma = *config.k_norm.get(dim).ok_or(KESTREL_ERR_INVALID_ARG)? as f64;
             let value = mean[dim] as f64 * inv_scale * gamma;
-            normed[dim] = round_to_dtype(value as f32, dims.dtype);
+            normed[dim] = round_to_dtype(round_f32(value), dims.dtype);
         }
         let head_base = kvh * d;
         out[head_base..head_base + d].copy_from_slice(&normed[..d]);
@@ -296,8 +310,8 @@ fn compute_pooled_key(
                 .ok_or(KESTREL_ERR_INVALID_ARG)? as f64;
             let x1 = normed[first] as f64;
             let x2 = normed[second] as f64;
-            let y1 = round_to_dtype((x1 * cos - x2 * sin) as f32, dims.dtype);
-            let y2 = round_to_dtype((x2 * cos + x1 * sin) as f32, dims.dtype);
+            let y1 = round_to_dtype(round_f32(x1 * cos - x2 * sin), dims.dtype);
+            let y2 = round_to_dtype(round_f32(x2 * cos + x1 * sin), dims.dtype);
             out[head_base + first] = y1;
             out[head_base + second] = y2;
         }
@@ -316,43 +330,44 @@ fn select_top_groups(scores: &[f64], limit: usize) -> Vec<usize> {
     order
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Keep operation parameters in backend contract order"
-)]
 fn indexer_sequence(
     dims: &IndexerDims,
     config: &PoolConfig<'_>,
-    slot: usize,
-    token_start: usize,
-    prior_total: usize,
-    query_len: usize,
-    positions: &[u32],
-    q_values: &[f32],
-    k_raw_values: &[f32],
-    pooled_state: &mut [f32],
-    tail_state: &mut [f32],
-    tail_pos: &mut [u32],
+    span: SequenceSpan,
+    input: IndexerInput<'_>,
+    cache: IndexerCache<'_>,
     selected: &mut [i32],
 ) -> Result<(), KestrelStatus> {
+    let SequenceSpan {
+        slot,
+        token_start,
+        prior_total,
+        query_len,
+    } = span;
+    let IndexerInput {
+        positions,
+        q_values,
+        k_raw_values,
+    } = input;
+    let IndexerCache {
+        pooled_state,
+        tail_state,
+        tail_pos,
+    } = cache;
+
     let d = dims.head_dim;
     let nkv = dims.kv_heads;
-    let nh = dims.num_heads;
     let r = dims.compress_ratio;
-    let group_size = nh / nkv;
-    let group_budget = dims.budget / r;
     let prev_tail = prior_total % r;
     let mut tail_count = prev_tail;
     let mut work_tail = try_vec_f32(r * nkv * d)?;
-    for member in 0..prev_tail {
-        for kvh in 0..nkv {
-            let src = ((slot * r + member) * nkv + kvh) * d;
-            let dst = (member * nkv + kvh) * d;
-            for dim in 0..d {
-                work_tail[dst + dim] = *tail_state.get(src + dim).ok_or(KESTREL_ERR_INVALID_ARG)?;
-            }
-        }
-    }
+    let used = prev_tail * nkv * d;
+    let start = slot * r * nkv * d;
+    work_tail[..used].copy_from_slice(
+        tail_state
+            .get(start..start + used)
+            .ok_or(KESTREL_ERR_INVALID_ARG)?,
+    );
     let mut group_start_pos = if prev_tail > 0 {
         to_usize(u64::from(
             *tail_pos.get(slot).ok_or(KESTREL_ERR_INVALID_ARG)?,
@@ -360,7 +375,6 @@ fn indexer_sequence(
     } else {
         0
     };
-    let q_width = nh * d;
     let k_width = nkv * d;
     for offset in 0..query_len {
         let token = token_start + offset;
@@ -371,15 +385,13 @@ fn indexer_sequence(
             ))?;
         }
         let k_base = token.checked_mul(k_width).ok_or(KESTREL_ERR_INVALID_ARG)?;
-        for kvh in 0..nkv {
-            for dim in 0..d {
-                let src = *k_raw_values
-                    .get(k_base + kvh * d + dim)
-                    .ok_or(KESTREL_ERR_INVALID_ARG)?;
-                let dst = (tail_count * nkv + kvh) * d + dim;
-                work_tail[dst] = src;
-            }
-        }
+        let k_end = k_base.checked_add(k_width).ok_or(KESTREL_ERR_INVALID_ARG)?;
+        let dst = tail_count * k_width;
+        work_tail[dst..dst + k_width].copy_from_slice(
+            k_raw_values
+                .get(k_base..k_end)
+                .ok_or(KESTREL_ERR_INVALID_ARG)?,
+        );
         tail_count += 1;
         if tail_count == r {
             if group_start_pos >= config.max_positions {
@@ -396,37 +408,7 @@ fn indexer_sequence(
             tail_count = 0;
         }
         let complete_groups = (rank + 1) / r;
-        let mut scores = Vec::new();
-        scores
-            .try_reserve_exact(complete_groups)
-            .map_err(|_| KESTREL_ERR_OUT_OF_MEMORY)?;
-        let inv_sqrt_d = 1.0 / (d as f64).sqrt();
-        let q_token_base = token.checked_mul(q_width).ok_or(KESTREL_ERR_INVALID_ARG)?;
-        for group in 0..complete_groups {
-            let mut rectified_sum = 0.0_f64;
-            let pooled_group_base = ((slot * dims.max_groups + group) * nkv) * d;
-            for head in 0..nh {
-                let kvh = head / group_size;
-                let q_head_base = q_token_base + head * d;
-                let pooled_head_base = pooled_group_base + kvh * d;
-                let mut dot = 0.0_f64;
-                for dim in 0..d {
-                    let qv = *q_values
-                        .get(q_head_base + dim)
-                        .ok_or(KESTREL_ERR_INVALID_ARG)? as f64;
-                    let kv = *pooled_state
-                        .get(pooled_head_base + dim)
-                        .ok_or(KESTREL_ERR_INVALID_ARG)? as f64;
-                    dot += qv * kv;
-                }
-                if dot > 0.0 {
-                    rectified_sum += dot;
-                }
-            }
-            scores.push(rectified_sum * inv_sqrt_d);
-        }
-        let groups_used = group_budget.min(complete_groups);
-        let picks = select_top_groups(&scores, groups_used);
+        let picks = rank_groups(dims, slot, token, complete_groups, q_values, pooled_state)?;
         let row = token
             .checked_mul(dims.selected_width)
             .ok_or(KESTREL_ERR_INVALID_ARG)?;
@@ -460,20 +442,12 @@ fn indexer_sequence(
             }
         }
     }
+
     if query_len > 0 {
-        for member in 0..r {
-            for kvh in 0..nkv {
-                let dst = ((slot * r + member) * nkv + kvh) * d;
-                if member < tail_count {
-                    let src = (member * nkv + kvh) * d;
-                    tail_state[dst..dst + d].copy_from_slice(&work_tail[src..src + d]);
-                } else {
-                    for dim in 0..d {
-                        tail_state[dst + dim] = 0.0;
-                    }
-                }
-            }
-        }
+        let start = slot * r * k_width;
+        let used = tail_count * k_width;
+        tail_state[start..start + used].copy_from_slice(&work_tail[..used]);
+        tail_state[start + used..start + r * k_width].fill(0.0);
         if let Some(entry) = tail_pos.get_mut(slot) {
             *entry = if tail_count > 0 {
                 u32::try_from(group_start_pos).map_err(|_| KESTREL_ERR_INVALID_ARG)?
@@ -485,6 +459,55 @@ fn indexer_sequence(
         }
     }
     Ok(())
+}
+
+fn rank_groups(
+    dims: &IndexerDims,
+    slot: usize,
+    token: usize,
+    complete_groups: usize,
+    q_values: &[f32],
+    pooled_state: &[f32],
+) -> Result<Vec<usize>, KestrelStatus> {
+    let d = dims.head_dim;
+    let nkv = dims.kv_heads;
+    let nh = dims.num_heads;
+    let r = dims.compress_ratio;
+    let group_size = nh / nkv;
+    let group_budget = dims.budget / r;
+    let q_width = nh * d;
+    let mut scores = Vec::new();
+    scores
+        .try_reserve_exact(complete_groups)
+        .map_err(|_| KESTREL_ERR_OUT_OF_MEMORY)?;
+    let inv_sqrt_d = 1.0 / (d as f64).sqrt();
+    let q_token_base = token.checked_mul(q_width).ok_or(KESTREL_ERR_INVALID_ARG)?;
+    for group in 0..complete_groups {
+        let mut rectified_sum = 0.0_f64;
+        let pooled_group_base = ((slot * dims.max_groups + group) * nkv) * d;
+        for head in 0..nh {
+            let kvh = head / group_size;
+            let q_head_base = q_token_base + head * d;
+            let pooled_head_base = pooled_group_base + kvh * d;
+            let mut dot = 0.0_f64;
+            for dim in 0..d {
+                let qv = *q_values
+                    .get(q_head_base + dim)
+                    .ok_or(KESTREL_ERR_INVALID_ARG)? as f64;
+                let kv = *pooled_state
+                    .get(pooled_head_base + dim)
+                    .ok_or(KESTREL_ERR_INVALID_ARG)? as f64;
+                dot += qv * kv;
+            }
+            if dot > 0.0 {
+                rectified_sum += dot;
+            }
+        }
+        scores.push(rectified_sum * inv_sqrt_d);
+    }
+    let groups_used = group_budget.min(complete_groups);
+    let picks = select_top_groups(&scores, groups_used);
+    Ok(picks)
 }
 
 pub(crate) unsafe fn qsa_indexer_impl(
@@ -514,12 +537,14 @@ pub(crate) unsafe fn qsa_indexer_impl(
     validate_indexer_metadata(
         &dims,
         &positions,
-        &seq_slots,
-        &seq_lens,
-        &query_lens,
+        SequenceMetadata {
+            seq_slots: &seq_slots,
+            seq_lens: &seq_lens,
+            query_lens: &query_lens,
+        },
         max_positions,
         &tail_pos_values,
-        views.tail.shape()[1] as usize,
+        to_usize(views.tail.shape()[1])?,
     )?;
     let q_values = views.q.read_f32()?;
     let k_raw_values = views.k_raw.read_f32()?;
@@ -552,16 +577,22 @@ pub(crate) unsafe fn qsa_indexer_impl(
         indexer_sequence(
             &dims,
             &config,
-            slot,
-            token_start,
-            prior_total,
-            query_len,
-            &positions,
-            &q_values,
-            &k_raw_values,
-            &mut pooled_state,
-            &mut tail_state,
-            &mut tail_pos,
+            SequenceSpan {
+                slot,
+                token_start,
+                prior_total,
+                query_len,
+            },
+            IndexerInput {
+                positions: &positions,
+                q_values: &q_values,
+                k_raw_values: &k_raw_values,
+            },
+            IndexerCache {
+                pooled_state: &mut pooled_state,
+                tail_state: &mut tail_state,
+                tail_pos: &mut tail_pos,
+            },
             &mut selected,
         )?;
         token_start += query_len;

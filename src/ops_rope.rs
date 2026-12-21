@@ -1,3 +1,4 @@
+use crate::dtype::round_f32;
 use core::mem::size_of;
 
 use kestrel_backend_abi::*;
@@ -63,10 +64,10 @@ fn rotate_in_place(
                 let sin = sin as f64;
                 let y1 = x1 * cos - x2 * sin;
                 let y2 = x2 * cos + x1 * sin;
-                *values.get_mut(first_index).ok_or(KESTREL_ERR_INVALID_ARG)? = y1 as f32;
+                *values.get_mut(first_index).ok_or(KESTREL_ERR_INVALID_ARG)? = round_f32(y1);
                 *values
                     .get_mut(second_index)
-                    .ok_or(KESTREL_ERR_INVALID_ARG)? = y2 as f32;
+                    .ok_or(KESTREL_ERR_INVALID_ARG)? = round_f32(y2);
             }
         }
     }

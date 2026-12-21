@@ -1,3 +1,6 @@
+use crate::dtype::round_f32;
+use crate::dtype::{e4m3_decode, e4m3_encode};
+use crate::matrix::dot_f64;
 use kestrel_backend_abi::*;
 use kestrel_model_mistral5_ext::*;
 
@@ -6,8 +9,7 @@ use crate::util::try_vec_f32;
 use crate::view::parse_required_view;
 
 use super::math::{
-    dot_f64, e4m3_decode, e4m3_encode, layer_norm, parse_positions, parse_sequences,
-    select_topk_indices, upward_pow2_scale,
+    TokenLocations, layer_norm, select_topk_indices, token_locations, upward_pow2_scale,
 };
 use super::{
     check_args_header, expect_view_shape, expect_weight_shape, round_cache_value,
@@ -42,31 +44,13 @@ pub(crate) unsafe fn dsa_indexer_impl(
     let query_lens = unsafe { parse_required_view(&args_ref.query_lens)? };
     let selected_out = unsafe { parse_required_view(&args_ref.selected_out)? };
 
-    require_float_dtype(&hidden)?;
-    require_float_dtype(&q_norm_w)?;
-    require_float_dtype(&q_norm_b)?;
-    require_float_dtype(&k_norm_w)?;
-    require_float_dtype(&k_norm_b)?;
-    require_float_dtype(&k_cache)?;
-    require_dtype(&selected_out, KESTREL_DTYPE_INT32)?;
-    let dtype = hidden.dtype();
-    for view in [&q_norm_w, &q_norm_b, &k_norm_w, &k_norm_b, &k_cache] {
-        if view.dtype() != dtype {
-            return Err(KESTREL_ERR_INVALID_ARG);
-        }
-    }
-    if args_ref.num_heads == 0
-        || args_ref.index_head_dim == 0
-        || args_ref.topk == 0
-        || !args_ref.norm_eps.is_finite()
-        || args_ref.norm_eps <= 0.0
-        || !args_ref.q_amax_floor.is_finite()
-        || args_ref.q_amax_floor < 0.0
-        || !args_ref.k_amax_floor.is_finite()
-        || args_ref.k_amax_floor < 0.0
-    {
-        return Err(KESTREL_ERR_INVALID_ARG);
-    }
+    let dtype = validate_inputs(
+        args_ref,
+        [
+            &hidden, &q_norm_w, &q_norm_b, &k_norm_w, &k_norm_b, &k_cache,
+        ],
+        &selected_out,
+    )?;
     let heads_u = u64::from(args_ref.num_heads);
     let head_dim_u = u64::from(args_ref.index_head_dim);
     let topk_u = u64::from(args_ref.topk);
@@ -120,25 +104,132 @@ pub(crate) unsafe fn dsa_indexer_impl(
     let heads = super::to_usize(heads_u)?;
     let topk = super::to_usize(topk_u)?;
     let slots = super::to_usize(slots_u)?;
-    let sequences = parse_sequences(&seq_slots, &query_lens, tokens, slots)?;
-    let token_positions = parse_positions(&positions, tokens, max_context)?;
-    let mut token_slots = vec![0usize; tokens];
-    for &(slot, start, len) in &sequences {
-        let slot_usize = slot as usize;
-        let mut previous: Option<usize> = None;
-        for token in start..start + len {
-            let position = token_positions[token];
-            if previous.is_some_and(|prev| position <= prev) {
-                return Err(KESTREL_ERR_INVALID_ARG);
-            }
-            previous = Some(position);
-            token_slots[token] = slot_usize;
-        }
-    }
+    let locations = token_locations(
+        &seq_slots,
+        &query_lens,
+        &positions,
+        tokens,
+        slots,
+        max_context,
+    )?;
     if tokens == 0 {
         return Ok(());
     }
 
+    let inputs = IndexerInputs {
+        hidden,
+        q_norm_w,
+        q_norm_b,
+        k_norm_w,
+        k_norm_b,
+        k_cache,
+        selected_out,
+        wq_b,
+        wk,
+        weights_proj,
+        tokens,
+        slots,
+        hidden_size,
+        q_width,
+        max_context,
+        head_dim,
+        heads,
+        topk,
+        fp8_indexer,
+        dtype,
+        locations,
+    };
+    compute_indexer(args_ref, inputs)
+}
+
+fn validate_inputs(
+    args_ref: &KestrelMistral5DsaIndexerArgs,
+    [hidden, q_norm_w, q_norm_b, k_norm_w, k_norm_b, k_cache]: [&crate::view::ViewRef; 6],
+    selected_out: &crate::view::ViewRef,
+) -> Result<u32, KestrelStatus> {
+    require_float_dtype(hidden)?;
+    require_float_dtype(q_norm_w)?;
+    require_float_dtype(q_norm_b)?;
+    require_float_dtype(k_norm_w)?;
+    require_float_dtype(k_norm_b)?;
+    require_float_dtype(k_cache)?;
+    require_dtype(selected_out, KESTREL_DTYPE_INT32)?;
+    let dtype = hidden.dtype();
+    for view in [q_norm_w, q_norm_b, k_norm_w, k_norm_b, k_cache] {
+        if view.dtype() != dtype {
+            return Err(KESTREL_ERR_INVALID_ARG);
+        }
+    }
+    if args_ref.num_heads == 0
+        || args_ref.index_head_dim == 0
+        || args_ref.topk == 0
+        || !args_ref.norm_eps.is_finite()
+        || args_ref.norm_eps <= 0.0
+        || !args_ref.q_amax_floor.is_finite()
+        || args_ref.q_amax_floor < 0.0
+        || !args_ref.k_amax_floor.is_finite()
+        || args_ref.k_amax_floor < 0.0
+    {
+        return Err(KESTREL_ERR_INVALID_ARG);
+    }
+    Ok(dtype)
+}
+
+struct IndexerInputs<'a> {
+    hidden: crate::view::ViewRef,
+    q_norm_w: crate::view::ViewRef,
+    q_norm_b: crate::view::ViewRef,
+    k_norm_w: crate::view::ViewRef,
+    k_norm_b: crate::view::ViewRef,
+    k_cache: crate::view::ViewRef,
+    selected_out: crate::view::ViewRef,
+    wq_b: super::WeightRef<'a>,
+    wk: super::WeightRef<'a>,
+    weights_proj: super::WeightRef<'a>,
+    tokens: usize,
+    slots: usize,
+    hidden_size: usize,
+    q_width: u64,
+    max_context: usize,
+    head_dim: usize,
+    heads: usize,
+    topk: usize,
+    fp8_indexer: bool,
+    dtype: u32,
+    locations: TokenLocations,
+}
+
+fn compute_indexer(
+    args_ref: &KestrelMistral5DsaIndexerArgs,
+    inputs: IndexerInputs<'_>,
+) -> Result<(), KestrelStatus> {
+    let IndexerInputs {
+        hidden,
+        q_norm_w,
+        q_norm_b,
+        k_norm_w,
+        k_norm_b,
+        k_cache,
+        selected_out,
+        wq_b,
+        wk,
+        weights_proj,
+        tokens,
+        slots,
+        hidden_size,
+        q_width,
+        max_context,
+        head_dim,
+        heads,
+        topk,
+        fp8_indexer,
+        dtype,
+        locations,
+    } = inputs;
+    let TokenLocations {
+        positions: token_positions,
+        slots: token_slots,
+    } = locations;
     let hidden_values = hidden.read_f32()?;
     let q_norm_weight = q_norm_w.read_f32()?;
     let q_norm_bias = q_norm_b.read_f32()?;
@@ -152,15 +243,10 @@ pub(crate) unsafe fn dsa_indexer_impl(
     if cache_values.len() != cache_len {
         return Err(KESTREL_ERR_INVALID_ARG);
     }
-    let weights_scale = if fp8_indexer {
-        let scale = (head_dim as f64).powf(-0.5) * (heads as f64).powf(-0.5);
-        scale as f32
-    } else {
-        ((head_dim as f64).powf(-0.5) * (heads as f64).powf(-0.5)) as f32
-    };
+    let weights_scale = round_f32((head_dim as f64).powf(-0.5) * (heads as f64).powf(-0.5));
     let mut selected_values =
         vec![-1i32; tokens.checked_mul(topk).ok_or(KESTREL_ERR_OUT_OF_MEMORY)?];
-    let mut q_val = try_vec_f32(q_width as usize)?;
+    let mut q_val = try_vec_f32(super::to_usize(q_width)?)?;
     let mut w_out = try_vec_f32(heads)?;
     let mut k_quant_row = try_vec_f32(head_dim)?;
     let mut logits = try_vec_f32(max_context)?;
@@ -180,32 +266,20 @@ pub(crate) unsafe fn dsa_indexer_impl(
 
         if fp8_indexer {
             for head in 0..heads {
-                let base = head * head_dim;
-                let slice = &q_raw[base..base + head_dim];
-                let mut amax = args_ref.q_amax_floor;
-                for &value in slice {
-                    amax = amax.max(value.abs());
-                }
-                let scale = upward_pow2_scale(amax);
-                let quant_scale = if scale == 0.0 { 0.0 } else { 1.0 / scale };
-                for d in 0..head_dim {
-                    let encoded = e4m3_encode(slice[d] * quant_scale);
-                    q_val[base + d] = e4m3_decode(encoded);
-                }
+                let range = head * head_dim..(head + 1) * head_dim;
+                let scale = quantize_indexer(
+                    &q_raw[range.clone()],
+                    args_ref.q_amax_floor,
+                    &mut q_val[range],
+                );
                 w_out[head] = w_raw[head] * scale * weights_scale;
             }
-            let mut amax = args_ref.k_amax_floor;
-            for &value in &k_norm {
-                amax = amax.max(value.abs());
-            }
-            let scale = upward_pow2_scale(amax);
-            let quant_scale = if scale == 0.0 { 0.0 } else { 1.0 / scale };
-            for d in 0..head_dim {
-                let encoded = e4m3_encode(k_norm[d] * quant_scale);
-                k_quant_row[d] = round_cache_value(e4m3_decode(encoded) * scale, dtype);
+            let scale = quantize_indexer(&k_norm, args_ref.k_amax_floor, &mut k_quant_row);
+            for x in &mut k_quant_row {
+                *x = round_cache_value(*x * scale, dtype);
             }
         } else {
-            q_val[..q_width as usize].copy_from_slice(&q_raw);
+            q_val.copy_from_slice(&q_raw);
             for head in 0..heads {
                 w_out[head] = w_raw[head] * weights_scale;
             }
@@ -222,11 +296,11 @@ pub(crate) unsafe fn dsa_indexer_impl(
             let mut score = 0.0f64;
             for head in 0..heads {
                 let q_head = &q_val[head * head_dim..head * head_dim + head_dim];
-                let dot = dot_f64(row, q_head)? as f32;
+                let dot = round_f32(dot_f64(row, q_head)?);
                 let relu = dot.max(0.0);
                 score += f64::from(relu) * f64::from(w_out[head]);
             }
-            *logit = score as f32;
+            *logit = round_f32(score);
         }
         let candidates = (position + 1).min(topk);
         let order = select_topk_indices(&logits[..=position], candidates);
@@ -238,6 +312,16 @@ pub(crate) unsafe fn dsa_indexer_impl(
     }
     k_cache.write_f32(&cache_values)?;
     selected_out.write_i32(&selected_values)
+}
+
+fn quantize_indexer(src: &[f32], floor: f32, dst: &mut [f32]) -> f32 {
+    let amax = src.iter().fold(floor, |m, v| m.max(v.abs()));
+    let scale = upward_pow2_scale(amax);
+    let quant_scale = if scale == 0.0 { 0.0 } else { 1.0 / scale };
+    for (x, y) in src.iter().zip(dst) {
+        *y = e4m3_decode(e4m3_encode(*x * quant_scale));
+    }
+    scale
 }
 
 pub(crate) unsafe extern "C" fn api_dsa_indexer(
